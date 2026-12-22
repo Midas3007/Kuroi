@@ -8,17 +8,30 @@ export interface RpcResult {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/** An answer that means the node will not serve us, such as a used-up plan, rather than something about the chain. */
+const REFUSAL =
+  /(rate|request|plan|daily|monthly|compute|usage)\S* limit|too many|quota|credits?\b|capacity|unauthori[sz]ed|forbidden|billing|upgrade your/i;
+export const isRefusal = (message: string) => REFUSAL.test(message) && !/revert/i.test(message);
+
+/** A node that fails this often in a row is left alone for a while. */
+const FAILS_TO_REST = 2;
+const REST_MS = 60_000;
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** The node answered and said no, as opposed to never answering. */
 export class RpcRefused extends Error {}
 
-/** One JSON-RPC endpoint with a cap on how often requests start. */
+/** One JSON-RPC endpoint with a cap on how often requests start, and a rest after repeated failures. */
 export class Endpoint {
   readonly url: string;
   private readonly gapMs: number;
   private next = 0;
   private id = 0;
+  private fails = 0;
+  private restUntil = 0;
+  /** What this node was asked and how often it had to rest, for the log. */
+  readonly stats = { requests: 0, bytes: 0, rests: 0 };
 
   private readonly perCall: boolean;
 
@@ -34,6 +47,18 @@ export class Endpoint {
     return Math.max(0, this.next - Date.now());
   }
 
+  get resting(): boolean {
+    return Date.now() < this.restUntil;
+  }
+
+  private outcome(ok: boolean): void {
+    this.fails = ok ? 0 : this.fails + 1;
+    if (this.fails < FAILS_TO_REST) return;
+    this.fails = 0;
+    this.restUntil = Date.now() + REST_MS;
+    this.stats.rests++;
+  }
+
   private async slot(calls: number): Promise<void> {
     const now = Date.now();
     const at = Math.max(now, this.next);
@@ -44,12 +69,26 @@ export class Endpoint {
   /** Sends one batch. Throws on transport failure or when the node rejects the batch as a whole. */
   async batch(calls: RpcCall[], timeoutMs = 20_000): Promise<RpcResult[]> {
     await this.slot(calls.length);
+    try {
+      const out = await this.post(calls, timeoutMs);
+      this.outcome(!out.some((r) => r.error && isRefusal(r.error.message)));
+      return out;
+    } catch (e) {
+      this.outcome(false);
+      throw e;
+    }
+  }
+
+  private async post(calls: RpcCall[], timeoutMs: number): Promise<RpcResult[]> {
     const first = this.id;
     this.id += calls.length;
+    const text = JSON.stringify(calls.map((c, i) => ({ jsonrpc: "2.0", id: first + i, ...c })));
+    this.stats.requests++;
+    this.stats.bytes += text.length;
     const res = await fetch(this.url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(calls.map((c, i) => ({ jsonrpc: "2.0", id: first + i, ...c }))),
+      body: text,
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) throw new RpcRefused(`${host(this.url)}: HTTP ${res.status}`);
@@ -73,20 +112,56 @@ export function host(url: string): string {
 
 let turn = 0;
 
-/** Asks two nodes at once, taking turns, and returns the first good answer. Throws the first node's reason if none has one. */
-export async function fastest(endpoints: Endpoint[], call: RpcCall, timeoutMs = 2000): Promise<unknown> {
-  const n = Math.min(2, endpoints.length);
+export interface FastestOptions {
+  timeoutMs?: number;
+  /** Wait this long for the first node before also asking the second. 0 asks both at once. */
+  hedgeMs?: number;
+  /** A node to include every time, unless it is resting. */
+  always?: Endpoint | null;
+}
+
+/**
+ * Asks two nodes, taking turns among those not resting, and returns the first good answer. The second is asked as soon
+ * as the first fails. Throws the first node's reason if neither has an answer.
+ */
+export async function fastest(endpoints: Endpoint[], call: RpcCall, opts: FastestOptions = {}): Promise<unknown> {
+  const { timeoutMs = 2000, hedgeMs = 0, always } = opts;
+  const awake = endpoints.filter((e) => !e.resting);
+  const pool = awake.length > 0 ? awake : endpoints;
   const start = turn++;
-  const picks = Array.from({ length: n }, (_, i) => endpoints[(start + i) % endpoints.length]!);
-  return Promise.any(
-    picks.map(async (ep) => {
-      // An answer that starts this late is about a block that is long gone.
-      if (ep.waitMs > 600) throw new Error(`${host(ep.url)}: too many requests waiting`);
-      const [r] = await ep.batch([call], timeoutMs);
-      if (r!.error || r!.result === undefined) throw new RpcRefused(r!.error?.message ?? "no result");
-      return r!.result;
-    }),
-  ).catch((e: AggregateError) => {
+  const picks = [0, 1].slice(0, pool.length).map((i) => pool[(start + i) % pool.length]!);
+  if (always && !always.resting) picks.splice(1, 1, always);
+
+  const ask = async (ep: Endpoint) => {
+    // An answer that starts this late is about a block that is long gone.
+    if (ep.waitMs > 600) throw new Error(`${host(ep.url)}: too many requests waiting`);
+    const [r] = await ep.batch([call], timeoutMs);
+    if (r!.error || r!.result === undefined) throw new RpcRefused(r!.error?.message ?? "no result");
+    return r!.result;
+  };
+  const first = ask(picks[0]!);
+  const tries = [first];
+  if (picks[1]) {
+    tries.push(
+      new Promise((ok, no) => {
+        let asked = false;
+        const go = () => {
+          if (!asked) ask(picks[1]!).then(ok, no);
+          asked = true;
+        };
+        if (hedgeMs === 0) return go();
+        const timer = setTimeout(go, hedgeMs);
+        first.then(
+          () => clearTimeout(timer),
+          () => {
+            clearTimeout(timer);
+            go();
+          },
+        );
+      }),
+    );
+  }
+  return Promise.any(tries).catch((e: AggregateError) => {
     throw e.errors[0];
   });
 }
@@ -111,6 +186,10 @@ export async function runAll(
   const worker = async (ep: Endpoint) => {
     let backoff = 500;
     while (queue.length > 0 || inFlight > 0) {
+      if (ep.resting && endpoints.some((e) => !e.resting)) {
+        await sleep(100);
+        continue;
+      }
       const job = queue.shift();
       if (!job) {
         await sleep(25);

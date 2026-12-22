@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,12 +10,14 @@ import { chooseBid, LADDER, LIQUIDATION_LADDER, WinRates } from "../src/bid.ts";
 import { ADDR, ROUTES } from "../src/config.ts";
 import { deployData } from "../src/contract.ts";
 import { decodeKuruFills, kuruLeg } from "../src/events.ts";
+import { bundle, GAP_LENS, LOAN_LENS } from "../src/bundle.ts";
+import { Changes, PRICE_UPDATE } from "../src/changes.ts";
 import { HeadRace, type Head } from "../src/feed.ts";
 import { kuroiAbi, kuroiInit } from "../src/generated/kuroi.ts";
 import { Nonces } from "../src/nonce.ts";
 import { encodePlan, exits, TOKENS } from "../src/plan.ts";
 import { episodes } from "../src/report.ts";
-import { host } from "../src/rpc.ts";
+import { Endpoint, fastest, host, isRefusal, runAll } from "../src/rpc.ts";
 import { Safety } from "../src/safety.ts";
 import { loadSettings } from "../src/settings.ts";
 import { executorAccount } from "../src/setup.ts";
@@ -283,4 +287,120 @@ test("groups consecutive blocks into one gap and splits on a hole in the data", 
     { b: 9, g: g(0.2) },
   ]);
   assert.deepEqual(eps.map((e) => [e.from, e.blocks, e.first, e.best]), [[2, 2, 0.1, 0.3], [5, 1, 0.2, 0.2], [9, 1, 0.2, 0.2]]);
+});
+
+/** A block's log filter, built the way nodes build it. */
+function bloomOf(...items: string[]): `0x${string}` {
+  let bits = 0n;
+  for (const x of items) {
+    const h = BigInt(keccak256(x as `0x${string}`));
+    for (const shift of [240n, 224n, 208n]) bits |= 1n << ((h >> shift) & 2047n);
+  }
+  return `0x${bits.toString(16).padStart(512, "0")}`;
+}
+
+test("only reads what a block touched, and everything when it cannot be sure", () => {
+  const all = ROUTES.map((_, i) => i);
+  const c = new Changes();
+  c.onHead({ number: 100, bloom: bloomOf() });
+  assert.deepEqual([c.routes, c.loans], [all, true], "the first block");
+  c.done(100, all, true);
+
+  c.onHead({ number: 101, bloom: bloomOf() });
+  assert.deepEqual([c.routes, c.loans], [[], false]);
+  c.onHead({ number: 102, bloom: bloomOf(ROUTES[2]!.market, ROUTES[4]!.poolId) });
+  assert.deepEqual([c.routes, c.loans], [[2, 4], false]);
+  c.onHead({ number: 103, bloom: bloomOf(ROUTES[2]!.market, PRICE_UPDATE[0]!) });
+  c.done(102, [2, 4], false);
+  assert.deepEqual([c.routes, c.loans], [[2], true], "touched again while block 102 was being read");
+  c.done(103, [2], true);
+
+  c.onHead({ number: 105, bloom: bloomOf() });
+  assert.deepEqual([c.routes, c.loans], [all, true], "block 104 never arrived");
+  c.done(105, all, true);
+  c.onHead({ number: 106, bloom: null });
+  assert.deepEqual([c.routes, c.loans], [all, true], "a node that leaves the filter out");
+  c.done(106, all, true);
+  for (let n = 107; n < 132; n++) c.onHead({ number: n, bloom: bloomOf() });
+  assert.deepEqual(c.routes, []);
+  c.onHead({ number: 132, bloom: bloomOf() });
+  assert.deepEqual([c.routes, c.loans], [all, true], "every 33 blocks regardless");
+});
+
+test("requests carry only the helper code they use", () => {
+  const with_ = (...to: `0x${string}`[]) => Object.keys(bundle(to.map((t) => ({ to: t, data: "0x" }))).params[2] as object);
+  assert.deepEqual(with_(ADDR.v4Quoter), []);
+  assert.deepEqual(with_(GAP_LENS, GAP_LENS), [GAP_LENS]);
+  assert.deepEqual(with_(GAP_LENS, LOAN_LENS), [GAP_LENS, LOAN_LENS]);
+});
+
+/** Local stand-ins for nodes. */
+async function withNodes(answers: ((id: number) => [status: number, body: object, delayMs?: number])[], run: (n: Endpoint[]) => Promise<void>) {
+  const servers = answers.map((answer) =>
+    createServer((req, res) => {
+      let text = "";
+      req.on("data", (d) => (text += d)).on("end", () => {
+        const [status, body, delay = 0] = answer(JSON.parse(text)[0].id);
+        setTimeout(() => res.writeHead(status).end(JSON.stringify(body)), delay);
+      });
+    }),
+  );
+  await Promise.all(servers.map((s) => new Promise<void>((ok) => s.listen(0, "127.0.0.1", ok))));
+  try {
+    await run(servers.map((s) => new Endpoint(`http://127.0.0.1:${(s.address() as AddressInfo).port}`, 1000)));
+  } finally {
+    for (const s of servers) s.close();
+  }
+}
+const good = (result: string, delay = 0) => (id: number): [number, object, number] => [200, [{ id, result }], delay];
+const bad = (message: string) => (id: number): [number, object] => [200, [{ id, error: { code: -32000, message } }]];
+const ASK = { method: "eth_call", params: [] };
+
+test("a node that refuses twice in a row is left alone, and a revert is not a refusal", async () => {
+  assert.ok(isRefusal("monthly capacity exceeded") && isRefusal("daily request limit reached") && isRefusal("Too many requests"));
+  assert.ok(!isRefusal("execution reverted: too many shares") && !isRefusal("header not found") && !isRefusal("exceeds block gas limit"));
+  await withNodes([bad("You have used up your plan's monthly credits"), good("0x1"), bad("execution reverted")], async ([out, ok, reverts]) => {
+    for (let i = 0; i < 6; i++) assert.equal(await fastest([out!, ok!], ASK), "0x1");
+    // One more can already be on its way when the second refusal arrives.
+    assert.ok(out!.resting && out!.stats.requests <= 3 && !ok!.resting);
+    for (let i = 0; i < 4; i++) await assert.rejects(fastest([reverts!], ASK), /reverted/);
+    assert.equal(reverts!.resting, false);
+    // Background work moves over too, and nothing hangs when every node is resting.
+const moved = await runAll([out!, ok!], [ASK, ASK], { batchSize: 1 });
+    assert.deepEqual(moved.map((r) => r.result), ["0x1", "0x1"]);
+    await assert.rejects(fastest([out!], ASK), /credits/);
+  });
+  await withNodes([() => [429, {}]], async ([busy]) => {
+    for (let i = 0; i < 2; i++) await assert.rejects(fastest([busy!], ASK), /429/);
+    assert.equal(busy!.resting, true);
+  });
+});
+
+test("the second node is asked only when the first is slow or fails, and the private node every time", async () => {
+  await withNodes([good("0xa"), good("0xb")], async (n) => {
+    for (let i = 0; i < 4; i++) await fastest(n, ASK, { hedgeMs: 200 });
+    assert.equal(n[0]!.stats.requests + n[1]!.stats.requests, 4);
+    for (let i = 0; i < 2; i++) await fastest(n, ASK);
+    assert.equal(n[0]!.stats.requests + n[1]!.stats.requests, 8);
+  });
+  await withNodes([good("0xa", 400), good("0xb")], async ([slowOne, quick]) => {
+    const t = Date.now();
+    for (let i = 0; i < 2; i++) assert.equal(await fastest([slowOne!, quick!], ASK, { hedgeMs: 50 }), "0xb");
+    assert.ok(Date.now() - t < 350);
+  });
+  await withNodes([bad("header not found"), good("0xb")], async (n) => {
+    const t = Date.now();
+    for (let i = 0; i < 2; i++) assert.equal(await fastest(n, ASK, { hedgeMs: 5000 }), "0xb");
+    assert.ok(Date.now() - t < 1000);
+  });
+  await withNodes([good("0xa"), good("0xb"), good("0xc")], async ([a, b, mine]) => {
+    for (let i = 0; i < 4; i++) await fastest([a!, b!], ASK, { always: mine });
+    assert.deepEqual([mine!.stats.requests, a!.stats.requests + b!.stats.requests], [4, 4]);
+  });
+});
+
+test("the private node's address is checked without repeating it", () => {
+  assert.equal(loadSettings({}).privateNode, null);
+  assert.equal(loadSettings({ MONAD_PRIVATE_URL: "https://node.example/v2/SECRET" }).privateNode, "https://node.example/v2/SECRET");
+  assert.throws(() => loadSettings({ MONAD_PRIVATE_URL: "node.example/v2/SECRET" }), (e: Error) => !e.message.includes("SECRET"));
 });

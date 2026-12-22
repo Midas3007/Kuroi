@@ -32,11 +32,14 @@ export class Shadow {
   private readonly nodes: Endpoint[];
   private readonly overrides: object;
   private readonly init: Hex;
+  /** Only watching is not a race, and the throwaway copy makes these requests large. */
+  private readonly hedgeMs: number;
 
   constructor(nodes: Endpoint[], contract: Address | null) {
     this.nodes = nodes;
     this.taker = contract ?? COPY;
     this.init = contract ? "0x" : init;
+    this.hedgeMs = contract ? 0 : 400;
     this.overrides = {
       [SHADOW]: { code: shadowCode, nonce: "0x0" },
       // Storage slot 0 is the executor. Pretend it is the runner, for this call only.
@@ -50,7 +53,7 @@ export class Shadow {
     const data = encodeFunctionData({ abi: shadowAbi, functionName: "run", args: [this.init, this.taker, datas] });
     const call = { to: SHADOW, data, gas: hex(CALL_GAS) };
     const params = [call, tag === "latest" ? tag : hex(tag), this.overrides];
-    const res = await fastest(this.nodes, { method: "eth_call", params }, 4000);
+    const res = await fastest(this.nodes, { method: "eth_call", params }, { timeoutMs: 4000, hedgeMs: this.hedgeMs });
     const [, used, out] = decodeFunctionResult({ abi: shadowAbi, functionName: "run", data: res as Hex });
     if (used.toLowerCase() !== this.taker.toLowerCase()) throw new Error(`shadow ran at ${used}, expected ${this.taker}`);
     return out.map((o, i) => ({

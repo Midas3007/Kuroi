@@ -28,8 +28,8 @@ cd bot && pnpm install
 pnpm watch
 ```
 
-It listens to five nodes at once and, every block, checks 7 pairs in both directions and every loan close to its
-line. It asks KyberSwap for a price every 1.5 seconds. Everything goes to `bot/data/live/`: each gap, who took it and
+It listens to five nodes at once and, every block, checks what changed among 7 pairs and the loans close to
+their line. It asks KyberSwap for a price every 1.5 seconds. Everything goes to `bot/data/live/`: each gap, who took it and
 what they paid, each quote, and what each liquidation would have earned us. After a restart it fills in up to 1,500
 missed price blocks (7 minutes) and every missed borrower.
 
@@ -38,6 +38,20 @@ Then get the go / no-go numbers:
 ```bash
 pnpm report data/live/watch-*.jsonl
 ```
+
+## Nodes
+
+The bot runs on Monad's free public nodes.
+
+- **Blocks** come from five nodes at once; the first copy wins.
+- **Prices and loans are only read when they change.** Every block header says which contracts logged something, so the
+  bot reads just the pairs that moved, and loans only after a price feed updates. It reads everything every 33 blocks anyway.
+- **A node that fails twice in a row rests for a minute** and the others take over.
+- **Trades** are sent to every node at once.
+- **`MONAD_PRIVATE_URL`** is an optional node with your own key, used only for the last check before a trade and for sending
+  it. A free plan is enough. If its plan runs out, the public nodes carry on.
+
+Every 10 minutes the log shows how much data was sent. Railway charges $0.05 per GB for it, which is most of the hosting cost.
 
 ## Research tools
 

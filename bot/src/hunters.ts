@@ -14,7 +14,8 @@ import type { Outcome, Shadow } from "./shadow.ts";
 /** What the hunters need from the running bot. `fire` does nothing while only watching. */
 export interface Desk {
   nodes: Endpoint[];
-  logNodes: Endpoint[];
+  historyNodes: Endpoint[];
+  eventNodes: Endpoint[];
   shadow: Shadow;
   prices: Prices;
   kyber: Kyber;
@@ -23,6 +24,9 @@ export interface Desk {
   fire: (kind: "aave" | "morpho" | "rfq", o: Outcome) => Promise<Hex | null>;
   head: () => number;
 }
+
+/** Up to this many blocks back, about 10 minutes, any public node has the events. */
+const RECENT = 2000;
 
 const usdOf = (d: Desk) => (o: Outcome) => d.prices.usd(o.plan.token, o.profit) ?? 0;
 
@@ -126,11 +130,13 @@ export class LiquidationHunter {
     this.catching = true;
     try {
       while (this.book.block < to) {
+        const recent = to - this.book.block <= RECENT;
+        const step = recent ? 100 : 1000;
         const ranges: [number, number][] = [];
-        for (let b = this.book.block + 1; b <= to && ranges.length < 40; b += 1000) ranges.push([b, Math.min(b + 999, to)]);
+        for (let b = this.book.block + 1; b <= to && ranges.length < 40; b += step) ranges.push([b, Math.min(b + step - 1, to)]);
         const end = ranges.at(-1)![1];
         const logs = await must(
-          this.d.logNodes,
+          recent ? this.d.eventNodes : this.d.historyNodes,
           ranges.map(([a, b]) => ({
             method: "eth_getLogs",
             params: [{ address: [ADDR.aavePool, ADDR.morpho], topics: [[AAVE_BORROW, MORPHO_BORROW]], fromBlock: hex(a), toBlock: hex(b) }],

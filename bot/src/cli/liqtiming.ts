@@ -5,6 +5,7 @@
 // Reads the borrower's health factor in the blocks before the liquidation, back to the last block in which
 // the loan was still healthy. For the ones taken in the block that opened them, it also finds the Chainlink
 // price update that opened them and compares gas prices.
+import { PRICE_UPDATE } from "../changes.ts";
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { decodeFunctionResult, encodeFunctionData, parseAbi, type Hex } from "viem";
@@ -102,18 +103,14 @@ for (const r of [...rows].sort((a, b) => b.bonus - a.bonus).slice(0, 15))
     `$${r.bonus.toFixed(0).padStart(5)}  ${r.pair.padEnd(12)} open ${r.openBlocks} blocks, position ${r.idx} in block ${r.block}`,
   );
 
-// Chainlink's AnswerUpdated and NewTransmission events.
-const PRICE_UPDATE = new Set([
-  "0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f",
-  "0xc797025feeeaf2cd924c99e9205acb8ec04d5cad21c41ce637a38fb6dee6e016",
-]);
+const updates = new Set<string>(PRICE_UPDATE);
 const same = rows.filter((r) => r.openBlocks === 0);
 const blocks = [...new Set(same.map((r) => r.block))];
 const all = await must(nodes, blocks.map((b) => ({ method: "eth_getBlockReceipts", params: [hex(b)] })), { batchSize: 5 });
 const placed = same.flatMap((r) => {
   const txs = all[blocks.indexOf(r.block)] as { transactionHash: Hex; effectiveGasPrice: Hex; logs: Log[] }[];
   const at = txs.findIndex((t) => t.transactionHash === r.tx);
-  const update = txs.findLastIndex((t, i) => i < at && t.logs.some((l) => PRICE_UPDATE.has(l.topics[0]!)));
+  const update = txs.findLastIndex((t, i) => i < at && t.logs.some((l) => updates.has(l.topics[0]!)));
   if (update < 0) return [];
   const ratio = Number(txs[at]!.effectiveGasPrice) / Number(txs[update]!.effectiveGasPrice);
   return [{ behind: at - update, samePrice: Math.abs(ratio - 1) < 0.0001 }];

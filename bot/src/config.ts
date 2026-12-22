@@ -83,6 +83,11 @@ export const PUBLIC_HTTP = [
   "https://rpc3.monad.xyz",
 ];
 
+/** The only public node with event history in 1,000-block ranges. */
+export const PUBLIC_HISTORY = ["https://rpc2.monad.xyz"];
+/** Nodes that answer for events in ranges of up to 100 recent blocks. */
+export const PUBLIC_EVENTS = ["https://rpc.monad.xyz", "https://rpc1.monad.xyz", "https://rpc-mainnet.monadinfra.com", ...PUBLIC_HISTORY];
+
 export const PUBLIC_WS = [
   "wss://rpc.monad.xyz",
   "wss://rpc1.monad.xyz",

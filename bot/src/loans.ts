@@ -182,7 +182,7 @@ export class LoanBook {
     const data = (user: Address) => encodeFunctionData({ abi: loanLensAbi, functionName: "aaveHoldings", args: [ADDR.aavePool, user] });
     const reqs = [];
     for (let i = 0; i < users.length; i += 40) reqs.push(bundle(users.slice(i, i + 40).map((u) => ({ to: LOAN_LENS, data: data(u) }))));
-    const res = users.length === 1 ? [await fastest(this.nodes, reqs[0]!, 4000)] : await must(this.slow, reqs, { batchSize: 1 });
+    const res = users.length === 1 ? [await fastest(this.nodes, reqs[0]!, { timeoutMs: 4000 })] : await must(this.slow, reqs, { batchSize: 1 });
     res.flatMap(unbundle).forEach((r, i) => {
       if (!r) return;
       const list = decodeFunctionResult({ abi: loanLensAbi, functionName: "aaveHoldings", data: r }) as Holding[];

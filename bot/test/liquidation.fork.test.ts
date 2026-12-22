@@ -75,7 +75,7 @@ test("finds the loan, sells the collateral, repays, and books the bonus", async 
   const head = async () => Number(await rpc("eth_blockNumber"));
   let block = await head();
   const desk: Desk = {
-    nodes: [node], logNodes: [node], prices, ledger: new Ledger(dir, "watch"), log: console.log,
+    nodes: [node], historyNodes: [node], eventNodes: [node], prices, ledger: new Ledger(dir, "watch"), log: console.log,
     shadow: new Shadow([node], c.address), kyber: new Kyber(), head: () => block,
     fire: (kind, o) => engine.onOutcome(kind, o, block, 100n * 10n ** 9n),
   };

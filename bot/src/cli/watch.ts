@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 import { ARB_FILTERS, findArbs, type Log } from "../arbs.ts";
 import { WinRates } from "../bid.ts";
 import { bundle, unbundle } from "../bundle.ts";
+import { Changes } from "../changes.ts";
 import { ROUTES } from "../config.ts";
 import { Engine } from "../engine.ts";
 import { HeadRace, type Head } from "../feed.ts";
@@ -18,7 +19,7 @@ import { LiquidationHunter, RfqHunter, type Desk } from "../hunters.ts";
 import { Kyber } from "../kyber.ts";
 import { Ledger } from "../ledger.ts";
 import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
-import { LoanBook, type BookState } from "../loans.ts";
+import { LoanBook, type BookState, type Loan } from "../loans.ts";
 import { fetchScales, hex, must } from "../market.ts";
 import { TOKENS } from "../plan.ts";
 import { Prices } from "../prices.ts";
@@ -34,7 +35,10 @@ const cfg = loadSettings(process.env);
 // never hold up what has to happen inside a block.
 const nodes = cfg.http.map((u) => new Endpoint(u, 8, true));
 const slow = cfg.http.map((u) => new Endpoint(u, 4, true));
-const logNodes = cfg.logs.map((u) => new Endpoint(u, 4, true));
+const historyNodes = cfg.history.map((u) => new Endpoint(u, 4, true));
+const eventNodes = cfg.events.map((u) => new Endpoint(u, 2, true));
+const privateNode = cfg.privateNode ? new Endpoint(cfg.privateNode, 20) : null;
+const sendNodes = [...(privateNode ? [privateNode] : []), ...cfg.send.map((u) => new Endpoint(u, 20))];
 const ledger = new Ledger(cfg.dataDir, "watch");
 const log = (s: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${s}`);
 
@@ -75,8 +79,7 @@ async function goLive(): Promise<void> {
     const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
     if (cfg.resume && safety.resume(cfg.resume)) log("resumed by KUROI_RESUME");
     engine = await Engine.create({
-      live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, prices, safety, rates,
-      sendNodes: cfg.send.map((u) => new Endpoint(u, 20)),
+      live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, sendNodes, privateNode, prices, safety, rates,
       ledger: new Ledger(cfg.dataDir, "trades"),
       saveRates: (r) => save(ratesPath, JSON.stringify(r)),
     });
@@ -91,7 +94,7 @@ async function goLive(): Promise<void> {
 let newest = 0;
 let baseFee = 0n;
 const desk: Desk = {
-  nodes, logNodes, prices, ledger, log,
+  nodes, historyNodes, eventNodes, prices, ledger, log,
   shadow: new Shadow(nodes, null),
   kyber: new Kyber(),
   head: () => newest,
@@ -110,11 +113,15 @@ const rfq = cfg.strategies.has("rfq") ? new RfqHunter(desk, cfg.limits.maxTradeU
 
 if (cfg.mode === "watch") log("watching only: nothing can be sent");
 
-const call = scanCall(ROUTES, cfg.mode === "live" ? { maxIn: BigInt(Math.floor(cfg.limits.maxTradeUsd * 1e6)) } : {});
+const scanOptions = cfg.mode === "live" ? { maxIn: BigInt(Math.floor(cfg.limits.maxTradeUsd * 1e6)) } : {};
+const call = scanCall(ROUTES, scanOptions);
+/** While only watching, wait this long before asking a second node: it nearly halves the traffic we pay for. */
+const WATCH_HEDGE_MS = 200;
 const statePath = join(cfg.dataDir, "last-block.json");
 let last = existsSync(statePath) ? Number(JSON.parse(readFileSync(statePath, "utf8"))) : 0;
 let swept = 0;
-const totals = { blocks: 0, late: 0, missed: 0, gaps: 0, arbs: 0, arbUsd: 0, scanMs: [] as number[] };
+const totals = { blocks: 0, late: 0, missed: 0, gaps: 0, arbs: 0, arbUsd: 0, reads: 0, routeReads: 0, loanReads: 0, scanMs: [] as number[] };
+const startedAt = Date.now();
 const open = new Map<string, { since: number; best: number }>();
 
 function record(s: Snapshot, head: Head | null, scanMs: number | null): void {
@@ -125,7 +132,7 @@ function record(s: Snapshot, head: Head | null, scanMs: number | null): void {
   ledger.write({
     b: s.block,
     t: s.timestamp,
-    ...(head && { at: head.at, from: head.from, ms: scanMs }),
+    ...(head && { at: head.at, from: head.from, ...(scanMs !== null && { ms: scanMs }) }),
     ...(g.length > 0 && { g }),
     ...((g.length > 0 || s.block % 100 === 0) && { p: s.routes.map((x) => x.sides.map((y) => y.probeBps)) }),
   });
@@ -171,34 +178,69 @@ async function catchUp(from: number, to: number): Promise<void> {
   totals.late += blocks.length;
 }
 
+const changes = new Changes();
+/** The newest reading of each route, and its block. A route that has not moved since is still right. */
+const latest: { block: number; route: Snapshot["routes"][number] }[] = [];
+let under: { block: number; loans: Loan[] } = { block: 0, loans: [] };
+
+/** Reads what changed in this block, then acts on the newest state of everything. */
 async function scanHead(head: Head): Promise<void> {
-  const loans = book?.hotChecks();
-  const req = bundle([call, ...(loans?.reads ?? [])], hex(head.number));
+  const due = changes.routes;
+  const loans = changes.loans ? book?.hotChecks() : undefined;
+  let ms: number | null = null;
+  if (due.length > 0 || (loans?.reads.length ?? 0) > 0) {
+    ms = await readChanges(head, due, loans);
+    // Nobody answered: record this block later from the slow lane. What changed stays due for the next one.
+    if (ms === null) return catchUp(head.number, head.number);
+    totals.scanMs.push(ms);
+  }
+  // Loans first: one liquidation is worth days of arbitrage. A loan stays here until a later reading clears it.
+  if (hunter && under.loans.length > 0) background("loans", hunter.onUnder(under.loans, head.number));
+  if (ROUTES.some((_, i) => !latest[i])) return;
+  const snapshot: Snapshot = { block: head.number, timestamp: head.timestamp, routes: ROUTES.map((_, i) => latest[i]!.route) };
+  if (engine && cfg.strategies.has("dex") && head.number === newest) {
+    const hash = await engine.onSnapshot(snapshot, head.baseFee);
+    if (hash) log(`sent ${hash}`);
+  }
+  record(snapshot, head, ms);
+}
+
+/** Returns how long after the block the answer came, or null if no node had one in time. */
+async function readChanges(head: Head, due: number[], loans: ReturnType<LoanBook["hotChecks"]> | undefined): Promise<number | null> {
+  const scan = due.length > 0 ? [scanCall(due.map((i) => ROUTES[i]!), scanOptions)] : [];
+  const req = bundle([...scan, ...(loans?.reads ?? [])], hex(head.number));
   // The node we ask can be a moment behind the one that announced the block.
   for (let i = 0; i < 6; i++) {
-    const r = await fastest(nodes, req).catch(() => null);
+    const r = await fastest(nodes, req, { hedgeMs: engine ? 0 : WATCH_HEDGE_MS }).catch(() => null);
     if (typeof r === "string") {
-      const [scan, ...health] = unbundle(r);
+      const res = unbundle(r);
+      if (due.length > 0) {
+        const data = res.shift();
+        if (!data) throw new Error("the price scan reverted");
+        decodeScan(data).routes.forEach((route, k) => {
+          const id = due[k]!;
+          if (head.number >= (latest[id]?.block ?? 0)) latest[id] = { block: head.number, route };
+        });
+      }
+      changes.done(head.number, due, false);
       if (loans && loans.reads.length > 0) {
-        // Loans first: one liquidation is worth days of arbitrage.
-        const under = loans.decode(health);
-        background("loans", hunter!.onUnder(under, head.number));
+        try {
+          const found = loans.decode(res);
+          if (head.number >= under.block) under = { block: head.number, loans: found };
+          changes.done(head.number, [], true);
+        } catch (e) {
+          background("loans", Promise.reject(e)); // still due, so the next block reads them again
+        }
       }
-      if (!scan) throw new Error("the price scan reverted");
-      const ms = Date.now() - head.at;
-      totals.scanMs.push(ms);
-      const snapshot = decodeScan(scan);
-      if (engine && cfg.strategies.has("dex") && head.number === newest) {
-        const hash = await engine.onSnapshot(snapshot, head.baseFee);
-        if (hash) log(`sent ${hash}`);
-      }
-      record(snapshot, head, ms);
-      return;
+      totals.reads++;
+      totals.routeReads += due.length;
+      if (loans) totals.loanReads++;
+      return Date.now() - head.at;
     }
     await new Promise((ok) => setTimeout(ok, 40));
     if (newest > head.number + 2) break;
   }
-  await catchUp(head.number, head.number);
+  return null;
 }
 
 /** Who took the gaps, and what they paid: every Kuru/v4 arbitrage in the last blocks. */
@@ -220,7 +262,7 @@ async function sweepTo(to: number): Promise<void> {
   for (let b = from; b <= to; b += SWEEP) ranges.push([b, Math.min(b + SWEEP - 1, to)]);
   const logs = (
     await must(
-      logNodes,
+      eventNodes,
       ranges.flatMap(([a, b]) =>
         ARB_FILTERS.map((f) => ({ method: "eth_getLogs", params: [{ ...f, fromBlock: hex(a), toBlock: hex(b) }] })),
       ),
@@ -264,6 +306,7 @@ async function startLoans(block: number): Promise<void> {
   log(`${book.total} open loans over $10, ${book.hot.length} close to the line`);
   await hunter.catchUp(block - SWEEP_LAG);
   await hunter.refresh(block);
+  changes.touchLoans();
 }
 
 const feed = new HeadRace(cfg.ws, (head) => {
@@ -273,6 +316,7 @@ const feed = new HeadRace(cfg.ws, (head) => {
   swept ||= last > 0 ? Math.max(last, head.number - MAX_CATCH_UP) : head.number - SWEEP_LAG - 1;
   if (last > 0 && head.number > last + 1) background("catch-up", catchUp(last + 1, head.number - 1));
   last = head.number;
+  changes.onHead(head);
   background("scan", scanHead(head));
   if (engine) background("settle", engine.onHead(head.number));
   if (!started) {
@@ -289,7 +333,10 @@ const feed = new HeadRace(cfg.ws, (head) => {
     if (cfg.mode === "live" && !engine) background("setup", goLive());
     if (hunter && book) {
       const b = book;
-      background("loans", hunter.catchUp(head.number - SWEEP_LAG).then(() => hunter!.refresh(head.number)).then(() => save(loansPath, JSON.stringify(b))));
+      background("loans", hunter.catchUp(head.number - SWEEP_LAG).then(() => hunter!.refresh(head.number)).then(() => {
+        changes.touchLoans();
+        save(loansPath, JSON.stringify(b));
+      }));
     }
   }
   if (book && head.number % RELIST === 0) background("morpho", book.loadMorpho());
@@ -303,6 +350,13 @@ function summary(): void {
       `${totals.arbs} rival arbs worth $${totals.arbUsd.toFixed(2)}, scan p50 ${q(0.5)} ms p95 ${q(0.95)} ms`,
   );
   totals.scanMs = [];
+  log(`  read ${totals.reads} times: ${(totals.routeReads / Math.max(1, totals.blocks)).toFixed(1)} of ${ROUTES.length} pairs a block, loans in ${totals.loanReads} blocks`);
+  const all = [...new Set([...nodes, ...slow, ...historyNodes, ...eventNodes, ...sendNodes])];
+  const bytes = all.reduce((t, n) => t + n.stats.bytes, 0);
+  const rests = all.filter((n) => n.stats.rests > 0).map((n) => `${host(n.url)} ${n.stats.rests}`);
+  const perMonth = (bytes / (Date.now() - startedAt)) * 2.592;
+  log(`  nodes: ${(bytes / 1e6).toFixed(1)} MB sent, about ${perMonth.toFixed(0)} GB a month at this rate; rested ${rests.join(", ") || "none"}` +
+    (privateNode ? `; private node asked ${privateNode.stats.requests} times${privateNode.resting ? ", resting now" : ""}` : ""));
   if (hunter && book) {
     const h = hunter.totals;
     log(`  loans: ${book.total} open, ${book.hot.length} watched closely; ${h.seen} went under, ${h.profitable} worth taking ($${h.usd.toFixed(2)}), ${h.sent} sent`);

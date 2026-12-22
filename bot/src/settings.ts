@@ -1,5 +1,5 @@
 import { getAddress, isAddress, isHex, type Address, type Hex } from "viem";
-import { PUBLIC_HTTP, PUBLIC_WS } from "./config.ts";
+import { PUBLIC_EVENTS, PUBLIC_HISTORY, PUBLIC_HTTP, PUBLIC_WS } from "./config.ts";
 
 export const STRATEGIES = ["dex", "rfq", "liquidations"] as const;
 export type Strategy = (typeof STRATEGIES)[number];
@@ -23,7 +23,12 @@ export interface Settings {
   ws: string[];
   http: string[];
   send: string[];
-  logs: string[];
+  /** Asked for events of long ago, in ranges of 1,000 blocks. */
+  history: string[];
+  /** Asked for events of the last few minutes, in ranges of 100 blocks. */
+  events: string[];
+  /** Optional node with an API key, kept for the last check before a trade and the send. Never used for scanning. */
+  privateNode: string | null;
   dataDir: string;
   strategies: Set<Strategy>;
   /** watch: look only. live: trade. retire: send everything to the owner and stop. */
@@ -69,12 +74,18 @@ export function loadSettings(env: Env): Settings {
   const key = env.KUROI_EXECUTOR_KEY || null;
   if (key && (!isHex(key) || key.length !== 66)) throw new Error("KUROI_EXECUTOR_KEY must be 0x and 64 hex digits");
 
+  const privateNode = env.MONAD_PRIVATE_URL?.trim() || null;
+  // The address holds a key, so the message must not repeat it.
+  if (privateNode && !/^https:\/\//.test(privateNode)) throw new Error("MONAD_PRIVATE_URL must start with https://");
+
   const volume = env.RAILWAY_VOLUME_MOUNT_PATH;
   return {
     ws: list(env.MONAD_WS_URLS, PUBLIC_WS),
     http,
     send: list(env.MONAD_SEND_URLS, http),
-    logs: list(env.MONAD_LOG_URLS, ["https://rpc2.monad.xyz"]),
+    history: list(env.MONAD_LOG_URLS, PUBLIC_HISTORY),
+    events: list(env.MONAD_LOG_URLS, PUBLIC_EVENTS),
+    privateNode,
     dataDir: env.KUROI_DATA_DIR || volume || "data/live",
     strategies: new Set(strategies),
     mode,

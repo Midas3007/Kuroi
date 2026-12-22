@@ -43,6 +43,8 @@ export interface EngineDeps {
   live: LiveSettings;
   account: PrivateKeyAccount;
   nodes: Endpoint[];
+  /** An optional private node, used only for the last check before a trade. The send reaches it through `sendNodes`. */
+  privateNode?: Endpoint | null;
   sendNodes: Endpoint[];
   prices: Pick<Prices, "usd" | "monUsd">;
   safety: Safety;
@@ -165,7 +167,7 @@ export class Engine {
     if (profit === null) {
       // Either the first trade on this route, or the learned limit is now too tight, or the gap is gone.
       try {
-        const est = await fastest(nodes, { method: "eth_estimateGas", params: [tx] });
+        const est = await fastest(nodes, { method: "eth_estimateGas", params: [tx] }, { always: this.d.privateNode });
         gasLimit = (BigInt(est as Hex) * GAS_MARGIN_PCT) / 100n;
         profit = await this.simulate({ ...tx, gas: hex(gasLimit) });
       } catch (e) {
@@ -221,7 +223,7 @@ export class Engine {
 
   /** Runs the exact transaction with its exact gas limit. Returns the profit; throws if it would revert. */
   private async simulate(tx: object): Promise<bigint> {
-    const r = await fastest(this.d.nodes, { method: "eth_call", params: [tx, "latest"] });
+    const r = await fastest(this.d.nodes, { method: "eth_call", params: [tx, "latest"] }, { always: this.d.privateNode });
     return BigInt(r as Hex);
   }
 

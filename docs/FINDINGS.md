@@ -104,8 +104,11 @@ Limits worth knowing:
 - Without a source of pending transactions the bot reaches only liquidations still open one block later: about $100
   a day in total last month, shared with the bots that win it now.
 - Some collateral cannot be sold on Monad at all. The bot sees those loans, values them at $0 and leaves them.
-- The free nodes allow about 12 calls a second each. The bot stays under that, at about 135 ms per block for all
-  strategies. A paid node would mostly buy reliability.
+- The free nodes allow about 12 calls a second each. The bot stays well under that and reads a block's changes in about
+  110 ms. A paid node would mostly buy reliability.
+- The block header flagged every price change in 700 blocks checked and every loan change in 400, so 60-75% of price
+  reads could be skipped.
+- It sends roughly 150-200 GB a month in quiet markets, down from 660 GB before that. Expect more on busy days.
 - Aave liquidations of tokens with no pool in the bot's table are skipped. Morpho ones fall back to KyberSwap.
 
 Not built: Telegram status, several transactions at once, several wallets. Not done: a testnet run. Kuru's testnet has

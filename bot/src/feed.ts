@@ -1,3 +1,4 @@
+import type { Hex } from "viem";
 import { host } from "./rpc.ts";
 
 export interface Head {
@@ -5,6 +6,8 @@ export interface Head {
   /** Block time in seconds, as stamped by the block's leader. */
   timestamp: number;
   baseFee: bigint;
+  /** Which addresses and topics logged something in this block. null when the node left it out. */
+  bloom: Hex | null;
   /** Our clock when the first copy arrived, in ms. */
   at: number;
   from: string;
@@ -79,7 +82,7 @@ export class HeadRace {
     ws.onerror = reopen;
     ws.onclose = reopen;
     ws.onmessage = (e) => {
-      let msg: { params?: { result?: { number?: string; timestamp?: string; baseFeePerGas?: string } } };
+      let msg: { params?: { result?: { number?: string; timestamp?: string; baseFeePerGas?: string; logsBloom?: Hex } } };
       try {
         msg = JSON.parse(String(e.data));
       } catch {
@@ -89,11 +92,11 @@ export class HeadRace {
       if (!r?.number) return;
       alive();
       failures = 0;
-      this.arrived(host(url), Number(r.number), Number(r.timestamp), BigInt(r.baseFeePerGas ?? 0));
+      this.arrived(host(url), Number(r.number), Number(r.timestamp), BigInt(r.baseFeePerGas ?? 0), r.logsBloom ?? null);
     };
   }
 
-  private arrived(from: string, number: number, timestamp: number, baseFee: bigint): void {
+  private arrived(from: string, number: number, timestamp: number, baseFee: bigint, bloom: Hex | null): void {
     const at = Date.now();
     const s = this.stats.get(from)!;
     const first = this.recent.get(number);
@@ -107,6 +110,6 @@ export class HeadRace {
     this.recent.delete(number - 200);
     this.last = number;
     s.first++;
-    this.onHead({ number, timestamp, baseFee, at, from });
+    this.onHead({ number, timestamp, baseFee, bloom, at, from });
   }
 }
