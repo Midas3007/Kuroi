@@ -1,6 +1,7 @@
 .git
 contracts
 docs
+film
 **/node_modules
 **/data
 **/.env*

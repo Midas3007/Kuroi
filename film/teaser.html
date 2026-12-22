@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Kuroi teaser</title>
+<style>
+@font-face{font-family:Disp;font-weight:600;src:url(fonts/InterDisplay-SemiBold.otf)}
+@font-face{font-family:Disp;font-weight:500;src:url(fonts/InterDisplay-Medium.otf)}
+@font-face{font-family:Mono;font-weight:500;src:url(fonts/JetBrainsMono-Medium.ttf)}
+html,body{margin:0;background:#08080b}canvas{display:block}
+</style></head><body><canvas id="c"></canvas><script>
+// Kuroi teaser, 41.6 s, timed to score.py. 150 BPM, so one beat is 0.4 s: one Monad block.
+// Every beat adds a block to the chain, and that chain runs under the whole film.
+// The two price lines of the first act become the two ribbons of the K; the bolt that hits the bad loan completes it.
+// draw(t) paints any moment. Open with ?w=1080&h=1920 to play the vertical cut, or ?t=17.6 for one frame.
+const P = new URLSearchParams(location.search), W = +(P.get('w') || 1920), H = +(P.get('h') || 1080), V = H > W
+const c = document.getElementById('c'); c.width = W; c.height = H
+const g = c.getContext('2d'), BEAT = .4, BAR = 1.6, DUR = 41.6
+const INK = '#08080b', TEXT = '#f3effa', MUTE = '#9a90b0', P1 = '#b35bf2', P2 = '#7a2fc6', HOT = '#e6ccff'
+const L = V ? { cx: 540, cy: 820, cap: 1330, capSize: 72, tick: 1610, sw: 900, small: 28, mark: 560 }
+            : { cx: 960, cy: 450, cap: 830, capSize: 62, tick: 985, sw: 1500, small: 25, mark: 430 }
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x)), lerp = (a, b, k) => a + (b - a) * k
+const ease = (x) => { x = clamp(x); return x * x * x * (x * (x * 6 - 15) + 10) }
+const out = (x) => 1 - Math.pow(1 - clamp(x), 4), into = (x) => Math.pow(clamp(x), 3)
+const span = (t, a, b, i = .35, o = .3) => out((t - a) / i) * (1 - ease((t - b + o) / o))
+const img = (src) => { const i = new Image(); i.src = src; return i }
+const LOGO_K = img('logo-k.png'), LOGO_BOLT = img('logo-bolt.png')
+
+function txt(s, x, y, size, color, a = 1, o = {}) {
+  if (a <= .004) return 0
+  g.save(); g.globalAlpha *= a; g.fillStyle = color; g.font = `${o.weight || 600} ${size}px ${o.mono ? 'Mono' : 'Disp'}, sans-serif`
+  g.textAlign = o.align || 'center'; g.textBaseline = 'alphabetic'
+  g.letterSpacing = (o.track !== undefined ? o.track : o.mono ? size * .08 : -size * .018) + 'px'
+  const w = g.measureText(s).width; g.fillText(s, x, y); g.restore(); return w
+}
+/** One line at a time, word by word. `a` and `b` are when it comes in and when it has gone. */
+function caption(t, a, b, lines, lift = 0) {
+  if (t < a || t > b) return
+  const size = L.capSize, lh = size * 1.18, leave = ease((t - b + .3) / .3)
+  let n = 0
+  g.save(); g.font = `600 ${size}px Disp, sans-serif`; g.letterSpacing = -size * .018 + 'px'; g.textBaseline = 'alphabetic'; g.fillStyle = TEXT
+  lines.forEach((line, li) => {
+    const words = line.split(' '), sp = g.measureText(' ').width
+    let x = L.cx - g.measureText(line).width / 2
+    for (const w of words) {
+      const k = out((t - a - n++ * .07) / .45)
+      g.globalAlpha = k * (1 - leave); g.fillText(w, x, L.cap - lift + li * lh + (1 - k) * size * .35 - leave * size * .15)
+      x += g.measureText(w).width + sp
+    }
+  })
+  g.restore()
+}
+const pick = (wide, tall) => (V ? tall : wide)
+
+// ---- the chain ------------------------------------------------------------------------------------------------
+const HIT = 17.6, LAND = 25.6, FIRST = 129816896 - Math.round(HIT / BEAT)
+const USED = [21, 26, 27, 28].concat(44, 64)
+function chain(t) {
+  const m = ease((t - 4.3) / 1.1), n = Math.floor(t / BEAT + 1e-6), f = t / BEAT - n
+  const size = lerp(V ? 210 : 170, V ? 26 : 22, m), pitch = size * lerp(1.45, 2, m), y = lerp(L.cy, L.tick, m)
+  const pos = Math.max(0, n + out(f / .55) - 1)
+  const x = (i) => L.cx + (i - pos) * pitch
+  g.save(); g.lineWidth = lerp(5, 2, m)
+  g.strokeStyle = 'rgba(150,90,220,.45)'
+  g.beginPath(); g.moveTo(Math.max(-40, x(-40)), y); g.lineTo(x(n), y); g.stroke()
+  for (let i = Math.max(-40, n - Math.ceil(W / pitch)); i <= n; i++) {
+    const age = t - i * BEAT, px = x(i); if (px < -size) continue
+    const pop = i === n && i > 0 ? out(f / .5) : 1, used = USED.includes(i), s = size * lerp(.4, 1, pop), glow = Math.exp(-Math.max(0, age) * 3.2)
+    const fade = clamp((px + size) / (W * .22))
+    g.globalAlpha = fade * pop
+    g.beginPath(); g.roundRect(px - s / 2, y - s / 2, s, s, s * .2)
+    g.fillStyle = INK; g.fill()
+    g.fillStyle = used ? HOT : `rgba(${lerp(96, 190, glow)},${lerp(38, 110, glow)},${lerp(160, 250, glow)},${lerp(.32, 1, glow)})`; g.fill()
+    g.strokeStyle = used ? '#fff' : `rgba(179,91,242,${lerp(.5, 1, glow)})`; g.stroke()
+  }
+  g.restore()
+  txt('BLOCK ' + (FIRST + n).toLocaleString('en-US'), L.cx, y + (V ? 74 : 56), L.small, MUTE, out((t - 5.2) / .6), { mono: true })
+}
+
+// ---- two prices, then a loan ----------------------------------------------------------------------------------
+// where a gap opens (share of the stage from its middle), when it opens, the beat it closes on, and its height
+const GAPS = [[0, 5.9, 8.4, 1], [-.3, 9.6, 10.4, .62], [.29, 10, 10.8, .7], [-.04, 10.4, 11.2, .55]]
+const N = 240, AMP = V ? 230 : 190
+const wave = (u, t) => 26 * Math.sin(u * 5.1 + t * .9) + 15 * Math.sin(u * 11.7 - t * 1.3 + 1) + 7 * Math.sin(u * 23 + t * 2.1)
+const xOf = (u) => u * W
+const gapAt = (u, t) => {
+  let s = 9
+  for (const [x, a, b, k] of GAPS) {
+    const open = ease((t - a) / Math.min(1, b - a - .1)) * (1 - out((t - b) / .28)), d = (xOf(u) - L.cx - x * L.sw) / (V ? 190 : 235)
+    s += AMP * k * open * Math.exp(-d * d)
+  }
+  return s
+}
+const FALL = [[12.8, 1], [14, .96], [14.7, .62], [15.3, .7], [16, .36], [16.6, .42], [17.2, .12], [17.6, 0], [30, 0]]
+const level = (t) => { if (t <= FALL[0][0]) return 1; for (let i = 1; i < FALL.length; i++) if (t <= FALL[i][0]) { const [a, x] = FALL[i - 1], [b, y] = FALL[i]; return lerp(x, y, ease((t - a) / (b - a))) } return 0 }
+const HEAD = .66, LIMIT = V ? 150 : 110
+function lineY(which, u, t) {
+  const m = ease((t - 12.5) / .9), base = L.cy + wave(u, t), half = gapAt(u, t) / 2
+  const y0 = base + (which ? half : -half)
+  if (m === 0) return y0
+  const past = Math.min(t, HIT) - (HEAD - u) * 5.2
+  const y1 = which ? L.cy + LIMIT : L.cy + LIMIT - level(past) * (V ? 420 : 330) + 7 * Math.sin(u * 41 + 1) * clamp((HEAD - u) * 9)
+  return lerp(y0, y1, m)
+}
+/** Keeps a label clear of the line it names: just above its highest point there, or below its lowest. */
+function clearOf(which, chars, t, above) {
+  const u0 = (V ? 60 : 96) / W, u1 = u0 + chars * L.small * .69 / W; let y = lineY(which, u0, t)
+  for (let i = 1; i <= 12; i++) { const v = lineY(which, lerp(u0, u1, i / 12), t); y = above ? Math.min(y, v) : Math.max(y, v) }
+  return above ? y - 26 : y + 48
+}
+function stroke(pts, width, style, blur) {
+  g.lineWidth = width; g.strokeStyle = style; g.lineJoin = g.lineCap = 'round'; g.shadowColor = P1; g.shadowBlur = blur
+  g.beginPath(); pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.stroke(); g.shadowBlur = 0
+}
+const S2 = 4.9, S3END = 18.5, MORPH = 22.5
+function market(t) {
+  const a = ease((t - S2) / .7) * (1 - ease((t - S3END + .5) / .5)); if (a <= 0) return
+  const reveal = out((t - S2) / 1.3), loan = ease((t - 12.5) / .9), end = lerp(1.02, HEAD, loan)
+  const line = (w) => { const r = [], stop = Math.min(w ? 1.02 : end, reveal * 1.02); for (let i = 0; i <= N; i++) { const u = lerp(-.01, stop, i / N); r.push([xOf(u), lineY(w, u, t)]) } return r }
+  const top = line(0), low = line(1)
+  g.save(); g.globalAlpha = a
+  if (loan < 1) { // the gap itself, lit
+    const gr = g.createLinearGradient(0, L.cy - AMP / 2, 0, L.cy + AMP / 2); gr.addColorStop(0, 'rgba(179,91,242,.42)'); gr.addColorStop(1, 'rgba(122,47,198,.12)')
+    g.globalAlpha = a * (1 - loan); g.fillStyle = gr; g.beginPath(); top.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); low.slice().reverse().forEach(([x, y]) => g.lineTo(x, y)); g.fill(); g.globalAlpha = a
+  }
+  const bad = clamp((t - HIT + .4) / .4)
+  stroke(low, V ? 6 : 5, loan > .5 ? 'rgba(150,120,190,.75)' : '#8f49d6', 10)
+  stroke(top, V ? 7 : 6, '#d3a3ff', 22)
+  // each trade: a spark runs from the cheap line to the dear one, and the gap shuts behind it
+  for (const [x, , b] of GAPS) {
+    const k = (t - b + .24) / .24, u = (L.cx + x * L.sw) / W; if (k < 0 || t > b + .7) continue
+    const yl = lineY(1, u, Math.min(t, b)), yh = lineY(0, u, Math.min(t, b)), y = lerp(yl, yh, ease(k)), px = xOf(u)
+    g.globalAlpha = a * (1 - ease((t - b) / .6))
+    stroke([[px, yl], [px, y]], V ? 8 : 7, '#fff', 40)
+    if (t >= b) { const q = out((t - b) / .7); g.lineWidth = 5 * (1 - q); g.strokeStyle = HOT; g.beginPath(); g.arc(px, lineY(0, u, t), 20 + q * 120, 0, 7); g.stroke() }
+  }
+  g.globalAlpha = a
+  // names of the two venues, then of the two sides of the loan
+  const lx = V ? 60 : 96, mk = out((t - 5.6) / .5) * (1 - ease((t - 12.2) / .4))
+  const o = { mono: true, align: 'left' }
+  txt('KURU', lx, clearOf(0, 4, t, true), L.small, HOT, mk, o); txt('UNISWAP V4', lx, clearOf(1, 10, t, false), L.small, '#a884d0', mk, o)
+  const big = span(t, 6.9, 8.35, .35, .15), top0 = lineY(0, .5, t), low0 = lineY(1, .5, t)
+  txt('SELL HERE', L.cx, top0 - 34, L.small + 4, '#fff', big, { mono: true }); txt('BUY HERE', L.cx, low0 + 58, L.small + 4, '#fff', big, { mono: true })
+  const ln = out((t - 13.5) / .5)
+  txt('COLLATERAL', lx, clearOf(0, 10, t, true), L.small, HOT, ln, o); txt('LOAN LIMIT', lx, L.cy + LIMIT + 56, L.small, '#a884d0', ln, o)
+  if (loan > .6) { const hx = xOf(HEAD), hy = lineY(0, HEAD, t), r = 11 + 4 * Math.sin(t * 15.7) * bad; g.fillStyle = '#fff'; g.shadowColor = P1; g.shadowBlur = 40; g.beginPath(); g.arc(hx, hy, r, 0, 7); g.fill(); g.shadowBlur = 0 }
+  g.restore()
+}
+
+// ---- the mark -------------------------------------------------------------------------------------------------
+// centre lines of the two ribbons, in the 800-unit box of logo-k.png
+const RIB = [
+  [[700, 70], [569, 70], [274, 366], [258, 400], [272, 434], [569, 730], [711, 730], [711, 602], [551, 445]],
+  [[70, 400], [70, 70], [192, 70], [478, 362], [497, 400], [478, 438], [192, 730], [70, 730], [70, 398]],
+]
+function sample(pts, n) {
+  const d = [0]; for (let i = 1; i < pts.length; i++) d.push(d[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+  const r = []; let j = 1
+  for (let i = 0; i <= n; i++) { const s = d[d.length - 1] * i / n; while (j < d.length - 1 && d[j] < s) j++; const k = (s - d[j - 1]) / (d[j] - d[j - 1]); r.push([lerp(pts[j - 1][0], pts[j][0], k), lerp(pts[j - 1][1], pts[j][1], k)]) }
+  return r
+}
+const PATHS = RIB.map((r) => sample(r, N)), CENTER = [391, 400] // the middle of the whole mark, bolt included
+const TIP = [541, 415] // the bolt's point
+function ribbons(t, cx, cy, size) {
+  const k = size / 800
+  g.save(); g.globalAlpha = ease((t - MORPH + .5) / .5) * (1 - ease((t - 25) / .35))
+  PATHS.forEach((path, w) => {
+    const pts = path.map(([px, py], i) => {
+      const u = i / N, m = ease((t - MORPH - .1 - (w ? .12 : 0) - u * .22) / 1.65)
+      const x0 = lerp(-.02, 1.02, w ? 1 - u : u) * W, y0 = cy + wave(x0 / W, t) + (w ? 40 : -40)
+      return [lerp(x0, cx + (px - CENTER[0]) * k, m), lerp(y0, cy + (py - CENTER[1]) * k, m)]
+    })
+    const th = ease((t - MORPH - .7) / 1.6)
+    const gr = g.createLinearGradient(cx - size / 2, cy + size / 2, cx + size / 2, cy - size / 2); gr.addColorStop(0, P2); gr.addColorStop(1, P1)
+    stroke(pts, lerp(6, 71 * k, th), th < .02 ? (w ? '#8f49d6' : '#d3a3ff') : gr, lerp(20, 0, th))
+  })
+  g.restore()
+}
+function bolt(cx, cy, size, a = 1) { const k = size / 800; g.save(); g.globalAlpha *= a; g.drawImage(LOGO_BOLT, cx - CENTER[0] * k, cy - CENTER[1] * k, size, size); g.restore() }
+function mark(cx, cy, size, a, boltIn = 1) {
+  if (a <= 0) return
+  const k = size / 800
+  g.save(); g.globalAlpha *= a; g.drawImage(LOGO_K, cx - CENTER[0] * k, cy - CENTER[1] * k, size, size); g.restore()
+  if (boltIn > 0) { const d = (1 - boltIn) * H * .8; bolt(cx + d * .55, cy - d, size, a) }
+}
+function halo(x, y, r, a, col = '150,70,230') { if (a <= .003) return; const q = g.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, `rgba(${col},${a})`); q.addColorStop(.45, `rgba(${col},${a * .32})`); q.addColorStop(1, `rgba(${col},0)`); g.fillStyle = q; g.fillRect(x - r, y - r, 2 * r, 2 * r) }
+
+/** The liquidation: the logo's own bolt comes down on the exact block the loan goes bad. */
+function strike(t) {
+  if (t < HIT - .14 || t > HIT + 1.1) return
+  const size = V ? 1250 : 1050, k = size / 800, hx = xOf(HEAD), hy = L.cy + LIMIT, d = (1 - into((t - HIT + .14) / .14)) * H
+  const a = 1 - ease((t - HIT - .55) / .5)
+  halo(hx, hy, V ? 620 : 560, .75 * Math.exp(-Math.max(0, t - HIT) * 2.6) * a)
+  g.save(); g.beginPath(); g.rect(0, 0, W, hy + 4); g.clip()
+  bolt(hx - (TIP[0] - CENTER[0]) * k + d * .5, hy - (TIP[1] - CENTER[1]) * k - d, size, a); g.restore()
+  if (t >= HIT) { const q = out((t - HIT) / .9); g.lineWidth = 9 * (1 - q); g.strokeStyle = HOT; g.beginPath(); g.ellipse(hx, hy, 30 + q * 460, 10 + q * 120, 0, 0, 7); g.stroke() }
+}
+/** What that loan paid in the test replay. */
+function payout(t) {
+  const a = span(t, 18.5, 22.4, .5, .4); if (a <= 0) return
+  const roll = ease((t - 19.9) / .7), v = lerp(602, 546.72, roll), size = V ? 236 : 250, y = L.cy + size * .3
+  halo(L.cx, L.cy, V ? 560 : 620, .3 * a)
+  txt('$' + (roll > .5 ? v.toFixed(2) : roll > 0 ? v.toFixed(2) : '602'), L.cx, y, roll > 0 ? size * lerp(1, .92, roll) : size, TEXT, a, { track: -size * .035 })
+  txt('THE BONUS', L.cx, y - size * .98, L.small + 6, MUTE, a * (1 - ease((t - 19.8) / .2)), { mono: true })
+  txt('KEPT AFTER COSTS', L.cx, y - size * .98, L.small + 6, P1, a * ease((t - 20.05) / .25), { mono: true })
+  const note = a * out((t - 20.6) / .5)
+  if (V) { txt('REPLAY OF BLOCK 129,816,896', L.cx, y + 100, L.small, MUTE, note, { mono: true }); txt('NO RIVAL BOTS IN THE TEST', L.cx, y + 146, L.small, MUTE, note, { mono: true }) }
+  else txt('REPLAY OF BLOCK 129,816,896  ·  NO RIVAL BOTS IN THE TEST', L.cx, y + 92, L.small, MUTE, note, { mono: true })
+}
+const WORD = 'KUROI'
+function word(x, y, size, track, at, t, a = 1) {
+  g.save(); g.font = `600 ${size}px Disp, sans-serif`; g.textBaseline = 'alphabetic'; g.fillStyle = TEXT
+  const ws = [...WORD].map((l) => g.measureText(l).width), full = ws.reduce((p, q) => p + q, 0) + track * (WORD.length - 1)
+  let px = x - full / 2
+  for (let i = 0; i < WORD.length; i++) { const k = out((t - at - i * .1) / .5); g.globalAlpha = k * a; g.fillText(WORD[i], px, y + (1 - k) * size * .4); px += ws[i] + track }
+  g.restore()
+}
+function reveal(t) {
+  if (t < MORPH - .5 || t > 29.2) return
+  const cy = L.cy - (V ? 130 : 60), away = ease((t - 28.4) / .5), a = 1 - away
+  const hit = Math.max(0, t - LAND), glow = t >= LAND ? .25 + .75 * Math.exp(-hit * 2.4) : .12 * ease((t - 24) / 1.2)
+  halo(L.cx, cy, V ? 760 : 700, glow * .6 * a)
+  ribbons(t, L.cx, cy, L.mark)
+  mark(L.cx, cy, L.mark * (1 + .05 * Math.exp(-hit * 7) * (t >= LAND)), ease((t - 24.75) / .5) * a, into((t - LAND + .14) / .14))
+  if (t >= LAND) { const q = out(hit / 1.1); g.lineWidth = 12 * (1 - q); g.strokeStyle = `rgba(230,204,255,${1 - q})`; g.beginPath(); g.arc(L.cx, cy, L.mark * (.55 + q * .75), 0, 7); g.stroke() }
+  const wy = cy + L.mark / 2 + (V ? 230 : 165)
+  word(L.cx, wy, V ? 190 : 140, V ? 30 : 26, LAND + .4, t, a)
+  const s = out((t - LAND - 1.2) / .5) * a, f = V ? 46 : 38, o = { weight: 500, track: 0 }
+  txt('Arbitrage and liquidations on Monad', L.cx, wy + (V ? 104 : 86), f, MUTE, s, o)
+}
+
+// ---- the pitch ------------------------------------------------------------------------------------------------
+const STATS = [['3', 'strategies'], ['72', 'tests passed'], ['0', 'blocks missed in test runs']]
+function pitch(t) {
+  const a = 1 - ease((t - 32.2) / .4)
+  if (t > 28.9 && a > 0) STATS.forEach(([n, s], i) => {
+    const k = out((t - 29.2 - i * .8) / .5) * a, pop = 1 + .1 * Math.exp(-Math.max(0, t - 29.2 - i * .8) * 6)
+    if (V) { const y = 560 + i * 250; txt(n, 400, y + (1 - k) * 40, 190 * pop, i === 2 ? HOT : TEXT, k, { align: 'right', track: -6 }); s.length > 15 ? (txt('blocks missed', 450, y - 66, 50, MUTE, k, { align: 'left', weight: 500 }), txt('in test runs', 450, y - 6, 50, MUTE, k, { align: 'left', weight: 500 })) : txt(s, 450, y - 36, 50, MUTE, k, { align: 'left', weight: 500 }) }
+    else { const x = L.cx + (i - 1) * 500; txt(n, x, 470 + (1 - k) * 40, 230 * pop, i === 2 ? HOT : TEXT, k, { track: -8 }); txt(s, x, 555, 36, MUTE, k, { weight: 500, track: 0 }) }
+  })
+  const b = span(t, 32.8, 36.8, .4, .4)
+  if (b > 0) {
+    const pop = 1 + .14 * Math.exp(-(t - 32.8) * 5), size = V ? 440 : 400
+    halo(L.cx, L.cy, V ? 700 : 760, .34 * b)
+    txt('$20', L.cx, L.cy + size * .3, size * pop, TEXT, b, { track: -size * .04 })
+    txt('hosting and gas for about a month', L.cx, L.cy + size * .3 + (V ? 140 : 118), V ? 50 : 42, P1, b * out((t - 33.4) / .5), { weight: 500, track: 0 })
+  }
+}
+function close(t) {
+  const a = out((t - 36.8) / .6); if (a <= 0) return
+  const size = V ? 460 : 340, cy = V ? 660 : 330
+  halo(L.cx, cy, size * 1.5, .3 * a + .3 * Math.exp(-(t - 36.8) * 3))
+  mark(L.cx, cy, size * lerp(.94, 1, a), a)
+  word(L.cx, cy + size / 2 + (V ? 190 : 128), V ? 168 : 112, V ? 27 : 21, 37, t)
+  const n = out((t - 38.8) / .6), y = V ? 1478 : 906
+  if (V) { txt('Not live yet. No returns promised.', L.cx, y, 34, MUTE, n, { weight: 500, track: 0 }); txt('You can lose money.', L.cx, y + 46, 34, MUTE, n, { weight: 500, track: 0 }) }
+  else txt('Not live yet. No returns promised. You can lose money.', L.cx, y, 30, MUTE, n, { weight: 500, track: 0 })
+}
+
+// fine grain, so the dark gradients do not band once compressed
+const GRAIN = document.createElement('canvas'); GRAIN.width = GRAIN.height = 256
+{ const q = GRAIN.getContext('2d'), d = q.createImageData(256, 256); let s = 7; for (let i = 0; i < d.data.length; i += 4) { s = (s * 1103515245 + 12345) & 0x7fffffff; const v = (s >> 16) & 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 9 } q.putImageData(d, 0, 0) }
+
+function draw(t) {
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.fillStyle = INK; g.fillRect(0, 0, W, H)
+  const jolt = (a, k) => (t >= a ? k * Math.exp(-(t - a) * 9) * Math.sin((t - a) * 75) : 0), sh = jolt(HIT, 20) + jolt(LAND, 15)
+  g.translate(sh * .5, sh)
+  halo(L.cx, L.cy, Math.max(W, H) * .62, .13)
+  chain(t); market(t); strike(t); payout(t); reveal(t); pitch(t); close(t)
+  caption(t, .5, 4.5, pick(['Every 0.4 seconds, a new block.'], ['Every 0.4 seconds,', 'a new block.']))
+  caption(t, 5.4, 8.2, ['Same coin. Two prices.'])
+  caption(t, 8.4, 10.7, pick(['Kuroi buys the cheap one and sells the other.'], ['Kuroi buys the cheap one', 'and sells the other.']))
+  caption(t, 10.8, 12.8, pick(['One transaction. All or nothing.'], ['One transaction.', 'All or nothing.']))
+  caption(t, 13.2, 15.6, pick(['Prices fall, and loans go bad.'], ['Prices fall,', 'and loans go bad.']))
+  caption(t, 15.7, 18.3, pick(['The first to repay one gets a bonus.'], ['The first to repay one', 'gets a bonus.']))
+  caption(t, 18.7, 22.4, pick(['A real Monad loan, replayed in testing.'], ['A real Monad loan,', 'replayed in testing.']))
+  caption(t, 29.2, 32.5, ['It’s built.'])
+  caption(t, 32.8, 36.8, ['Now it needs gas.'])
+  caption(t, 37.8, 99, pick(['First it watches. Then it trades.'], ['First it watches.', 'Then it trades.']), V ? 50 : 0)
+  g.setTransform(1, 0, 0, 1, 0, 0)
+  const flash = (a, k) => (t >= a ? k * Math.exp(-(t - a) * 11) : 0), fl = flash(HIT, .6) + flash(LAND, .5)
+  if (fl > .01) { g.fillStyle = `rgba(225,200,255,${fl})`; g.fillRect(0, 0, W, H) }
+  g.globalCompositeOperation = 'overlay'; const o = Math.floor(t * 30) % 8 * 31; for (let y = -o; y < H; y += 256) for (let x = -o; x < W; x += 256) g.drawImage(GRAIN, x, y); g.globalCompositeOperation = 'source-over'
+}
+window.draw = draw; window.DUR = DUR
+window.READY = Promise.all([document.fonts.load('600 40px Disp'), document.fonts.load('500 40px Disp'), document.fonts.load('500 20px Mono'), LOGO_K.decode(), LOGO_BOLT.decode()]).then(() => {
+  if (P.has('norender')) return
+  if (P.has('t')) return draw(+P.get('t'))
+  const t0 = performance.now(); (function loop() { draw(((performance.now() - t0) / 1000) % DUR); requestAnimationFrame(loop) })()
+})
+</script></body></html>
