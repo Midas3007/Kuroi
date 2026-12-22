@@ -101,7 +101,11 @@ test("finds the loan, sells the collateral, repays, and books the bonus", async 
     if (hunter.totals.sent === 0) await rpc("anvil_mine", "0x5", "0x0");
   }
   assert.equal(hunter.totals.sent, 1, `${why}\n${logs()}`);
-  await engine.onHead(await head());
+  // Mining it can also wait on mainnet state.
+  for (let i = 0; i < 60 && !engine.idle; i++) {
+    await engine.onHead(block);
+    if (!engine.idle) await new Promise((r) => setTimeout(r, 1000));
+  }
 
   const rows = logs().split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const result = rows.find((r) => r.type === "result");
