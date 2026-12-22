@@ -15,6 +15,8 @@ interface State {
   trades: number;
   /** Why the bot stopped itself. Only a person clears this. */
   halted: string | null;
+  /** The last KUROI_RESUME value that was acted on, so that each value clears one stop only. */
+  resumed?: string;
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -67,6 +69,16 @@ export class Safety {
     else if (this.state.failsInARow >= this.limits.maxFailsInARow)
       this.state.halted = `${this.state.failsInARow} losing transactions in a row`;
     this.save();
+  }
+
+  /** Clears a stop once per new token. Restarting with the same token changes nothing. */
+  resume(token: string): boolean {
+    if (!this.state.halted || this.state.resumed === token) return false;
+    this.state.halted = null;
+    this.state.failsInARow = 0;
+    this.state.resumed = token;
+    this.save();
+    return true;
   }
 
   halt(reason: string): void {

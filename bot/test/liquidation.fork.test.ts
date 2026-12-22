@@ -81,7 +81,8 @@ test("finds the loan, sells the collateral, repays, and books the bonus", async 
   };
   const nobody = "0x00000000000000000000000000000000000000b2";
   const book = new LoanBook([node], [node], prices, { block, aave: [BORROWER, nobody] });
-  await book.refresh();
+  // The fork fetches state from mainnet the first time it is touched, slower than the bot is willing to wait.
+  for (let i = 0; i < 8; i++) if (await book.refresh().then(() => true, () => false)) break;
   assert.deepEqual(book.hot.map((l) => l.user), [BORROWER]);
 
   const under = async () => {

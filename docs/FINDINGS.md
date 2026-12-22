@@ -32,7 +32,11 @@ only when both sides happen in one transaction. A crash day would look very diff
 
 That is about $500 a day against $14, with 29 Aave liquidations over $100 making up 80% of the Aave total. It is
 lumpy: two days brought in $8,200 of it. The bonus is valued at Aave's oracle price, before the cost of selling the
-collateral, which can be large during a crash. Euler and Curvance were not measured.
+collateral. Euler and Curvance were not measured.
+
+Selling costs less than feared. The bot's planner was run on the block before six real liquidations worth $2,459
+together, and kept $2,234 (91%) after selling the collateral and repaying. Selling through two pools at once helps on
+the big ones: $510 against $430 for the best single pool on the $602 case.
 
 The race is about speed, not tips. Of the 73 Aave liquidations worth $20 or more:
 
@@ -51,7 +55,16 @@ something we saw directly.
   whoever wins it now.
 - **With one**, the $9,884 group opens up too. Whether anyone sells that access is the question to answer first.
 
-## 3. What changed from the original plan
+## 3. Signed quotes look thin so far
+
+In a few minutes of asking KyberSwap for prices on WETH, cbBTC and MON ($300 and $2,000, both directions) and comparing
+them with Kuru and v4, the best round trip was still 13 bps short of breaking even. That is a very small sample. The
+bot now records every comparison, so the live log will settle it.
+
+KyberSwap's quotes cannot use v4 pools here: v4 can be entered once per transaction and our contract is already
+inside it. 1inch and 0x need API keys and are not connected.
+
+## 4. What changed from the original plan
 
 - **Kuru was redeployed around 15 October 2026.** `placeAndExecuteMarketBuy(..., isMargin, isFillOrKill)` from the build
   spec is gone. Trades now settle from a balance inside Kuru's AccountCore, so the contract deposits, swaps and
@@ -65,7 +78,7 @@ something we saw directly.
 - **Seven pairs overlap**, not just MON: WETH, cbBTC, MON, NVDAx, TSLAx, SPYx and ANTx. The stock tokens need wrapping
   for v4, which the contract handles.
 
-## 4. The two reference repositories
+## 5. The two reference repositories
 
 **ArbHunter** (read at commit 150b11f) is for Base, with v2/v3 pools only and nothing for Kuru, v4 or Monad. It has no
 licence, so no code was copied. Ideas used, written from scratch: trading off by default behind several settings that must
@@ -75,10 +88,25 @@ its nonce is a plain counter.
 
 **SwitchHitter** could not be opened: it is private, deleted or the link is misspelled.
 
-## 5. What is built and what is not
+## 6. What is built and what is not
 
-Tested against real Monad state on a local fork, including the full path from gap to booked profit on a real $6.03
-gap. **Nothing has been deployed, and no transaction has been sent to any live network.**
+Built: Kuru/v4 arbitrage, signed-quote arbitrage through KyberSwap, and Aave v3 and Morpho Blue liquidations, in one
+contract and one bot. Tested against real Monad state on local forks:
 
-Not built: Telegram status, signed quotes (RFQ), liquidations, several gaps in one transaction, several wallets. Not
-done: a testnet run. Kuru's testnet has different addresses, and we have not checked for matching v4 pools there.
+- the full live path on a real $6.03 gap: the bot deploys its contract, trades, books the profit and sends it home;
+- eight real past liquidations, on both lenders, selling through v4, v3, Curve and Kuru;
+- a stolen executor key with a hostile router, market or pool cannot take profit held in the contract.
+
+**Nothing has been deployed, and no transaction has been sent to any live network.**
+
+Limits worth knowing:
+
+- Without a source of pending transactions the bot reaches only liquidations still open one block later: about $100
+  a day in total last month, shared with the bots that win it now.
+- Some collateral cannot be sold on Monad at all. The bot sees those loans, values them at $0 and leaves them.
+- The free nodes allow about 12 calls a second each. The bot stays under that, at about 135 ms per block for all
+  strategies. A paid node would mostly buy reliability.
+- Aave liquidations of tokens with no pool in the bot's table are skipped. Morpho ones fall back to KyberSwap.
+
+Not built: Telegram status, several transactions at once, several wallets. Not done: a testnet run. Kuru's testnet has
+different addresses, and we have not checked for matching v4 pools, Aave or Morpho there.

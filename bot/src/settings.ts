@@ -33,6 +33,8 @@ export interface Settings {
   owner: Address | null;
   /** Optional: without it the bot makes its own key and keeps it in the data folder. */
   key: Hex | null;
+  /** Any new value here restarts a bot that stopped itself. */
+  resume: string | null;
   /** True when files written to `dataDir` survive a restart. */
   durable: boolean;
 }
@@ -87,6 +89,7 @@ export function loadSettings(env: Env): Settings {
     },
     owner: owner ? getAddress(owner) : null,
     key: key as Hex | null,
+    resume: env.KUROI_RESUME || null,
     // On Railway everything outside a volume is thrown away at each deploy.
     durable: !env.RAILWAY_ENVIRONMENT_ID || Boolean(volume && (env.KUROI_DATA_DIR || volume).startsWith(volume)),
   };

@@ -3,12 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@10.28.0",
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
     "test": "node --test test/unit.test.ts",
-    "test:fork": "node --test test/engine.fork.test.ts",
+    "test:fork": "node --test test/engine.fork.test.ts test/liquidation.fork.test.ts",
     "typecheck": "tsc --noEmit",
     "abi": "node scripts/export-abi.ts",
     "replay": "node src/cli/replay.ts",
@@ -18,7 +19,8 @@
     "census": "node src/cli/census.ts",
     "losers": "node src/cli/losers.ts",
     "liquidations": "node src/cli/liquidations.ts",
-    "liqtiming": "node src/cli/liqtiming.ts"
+    "liqtiming": "node src/cli/liqtiming.ts",
+    "borrowers": "node src/cli/borrowers.ts"
   },
   "dependencies": {
     "viem": "^2.58.15"

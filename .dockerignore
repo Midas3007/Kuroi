@@ -1,0 +1,7 @@
+.git
+contracts
+docs
+**/node_modules
+**/data
+**/.env*
+**/*.log

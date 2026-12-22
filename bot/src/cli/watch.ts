@@ -73,6 +73,7 @@ async function goLive(): Promise<void> {
     const ratesPath = join(cfg.dataDir, "winrates.json");
     const rates = new WinRates(existsSync(ratesPath) ? JSON.parse(readFileSync(ratesPath, "utf8")) : {});
     const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
+    if (cfg.resume && safety.resume(cfg.resume)) log("resumed by KUROI_RESUME");
     engine = await Engine.create({
       live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, prices, safety, rates,
       sendNodes: cfg.send.map((u) => new Endpoint(u, 20)),
@@ -81,7 +82,7 @@ async function goLive(): Promise<void> {
     });
     desk.shadow = new Shadow(nodes, c.address);
     log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, daily loss limit $${cfg.limits.dailyLossUsd}`);
-    if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Delete ${join(cfg.dataDir, "safety.json")} to clear.`);
+    if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Set KUROI_RESUME to any new value to start again`);
   } finally {
     starting = false;
   }

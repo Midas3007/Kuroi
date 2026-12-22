@@ -1,16 +1,19 @@
 # Kuroi
 
-Arbitrage bot for Monad. It looks for price gaps between the Kuru order books and Uniswap v4 pools, and can
-close them in one transaction with borrowed money.
+Trading bot for Monad with three strategies in one contract, all paid for with borrowed money:
 
-**Status: watching only.** Nothing is deployed and trading is off by default. Read
-[docs/FINDINGS.md](docs/FINDINGS.md) before turning it on: so far the numbers say this route is too small.
+- **dex**: price gaps between the Kuru order books and Uniswap v4 pools
+- **rfq**: KyberSwap quotes that are better than Kuru or v4
+- **liquidations**: loans on Aave v3 and Morpho Blue that fall below their safety line
+
+**Status: nothing is deployed and trading is off by default.** What we measured, and how much each strategy can
+realistically earn, is in [docs/FINDINGS.md](docs/FINDINGS.md).
 
 | Folder | What it is |
 | - | - |
 | `bot/` | The bot and the research tools (TypeScript, Node 22.18+) |
 | `contracts/src/KuroiArb.sol` | The trading contract |
-| `contracts/src/lens/GapLens.sol` | Read-only gap finder. Runs inside an `eth_call`, never deployed |
+| `contracts/src/lens/` | Read-only helpers that run inside an `eth_call`. Never deployed |
 | `docs/FINDINGS.md` | What we measured, and what changed from the original plan |
 
 ## Watch
@@ -25,9 +28,10 @@ cd bot && pnpm install
 pnpm watch
 ```
 
-It listens to five nodes at once, checks all 7 pairs in both directions every block, and records each gap, how
-long it lasted, who took it and what they paid, in `bot/data/live/`. If it stops, start it again: it fills in up
-to 3,000 missed blocks (15 minutes) and marks anything older as missed.
+It listens to five nodes at once and, every block, checks 7 pairs in both directions and every loan close to its
+line. It asks KyberSwap for a price every 1.5 seconds. Everything goes to `bot/data/live/`: each gap, who took it and
+what they paid, each quote, and what each liquidation would have earned us. After a restart it fills in up to 1,500
+missed price blocks (7 minutes) and every missed borrower.
 
 Then get the go / no-go numbers:
 
@@ -46,6 +50,7 @@ All read-only.
 | `pnpm losers` | What rival contracts spend in total, failed transactions included |
 | `pnpm census --hours 24` | All one-transaction arbitrage on every Monad exchange |
 | `pnpm liquidations --days 30` | Aave and Morpho liquidations, and their profit (about 11 minutes) |
+| `pnpm borrowers` | Rebuilds the list of Aave borrowers the bot starts from (hours; resumes if stopped) |
 | `pnpm liqtiming` | How long those liquidations were open before someone took them |
 
 ## Tests
@@ -68,25 +73,30 @@ cd bot && pnpm test:fork
 cd contracts && MONAD_RPC_URL=https://rpc.monad.xyz forge test
 ```
 
-## Going live, if the numbers ever say so
+After changing a contract, run `forge build` and then `pnpm abi`: the bot deploys the bytecode saved in
+`bot/src/generated/`.
 
-1. Make two new wallets. The **owner** (cold, ideally hardware) controls the contract and collects profit. The
-   **executor** (hot) can only fire trades on routes the owner approved. A thief with the executor key can burn
-   its gas money but cannot withdraw profit or add a route.
-2. Dry-run the deployment with one route. Add `--broadcast` to do it for real.
+## Running it on Railway
 
-   ```bash
-   cd contracts && MONAD_RPC_URL=https://rpc.monad.xyz EXECUTOR=0x... ROUTES=2 forge script script/Deploy.s.sol --rpc-url monad --account <owner keystore>
-   ```
+The repository deploys as it is (`Dockerfile`, `railway.json`). The service needs a **volume mounted at `/data`**: the bot's
+wallet key lives there, and without a volume the bot refuses to trade.
 
-3. Fund the executor with a little over 10 MON, fill in `bot/.env` from `bot/.env.example`, and run `pnpm watch`.
+1. Deploy with no variables. It only watches.
+2. Set `KUROI_OWNER` to the address of a wallet you control and `KUROI_MODE=live`. The bot makes its own wallet and prints its
+   address in the log with how much MON it needs. The owner cannot be changed later.
+3. Send MON to that address. Within a minute the bot deploys its contract and starts trading.
+
+All settings are in [bot/.env.example](bot/.env.example).
+
+**Who can do what.** The owner wallet controls the contract. The bot's key can only fire trades and send money *to the
+owner*. Someone who steals the bot's key can waste its gas money, but cannot take profit from the contract.
 
 **To stop it**, any one of these is enough:
 
-- Create a file called `STOP` in the data folder. No new trades are sent.
+- Set `KUROI_MODE=watch`.
 - From the owner wallet, call `setExecutor(address(0))`. The contract refuses every trade, even with a stolen key.
-- It stops itself at the daily loss limit, after 12 losses in a row, or if a transaction gets stuck. It then stays
-  stopped until you delete `safety.json`.
+- It stops itself at the daily loss limit ($2 by default), after 12 losses in a row, or if a transaction gets stuck, and
+  stays stopped until you set `KUROI_RESUME` to a new value.
 
-**To collect profit**, from the owner wallet: `sweep(USDC)` for trades that bought on Kuru first, and
-`withdrawKuru(USDC, amount)` for trades that bought on v4 first.
+**To collect everything**, set `KUROI_MODE=retire`. The bot sends all profit and its leftover MON to the owner, then stops. Do this
+before deleting the service or its volume.

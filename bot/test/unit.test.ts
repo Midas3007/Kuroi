@@ -174,6 +174,18 @@ test("stops after too many losses in a row, and on the stop file", () => {
   assert.match(s.refuse(0.01)!, /3 losing/);
 });
 
+test("a stopped bot resumes once per new token, not on every restart", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
+  const open = () => new Safety({ dailyLossUsd: 5, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
+  open().halt("test");
+  assert.equal(open().resume("a"), true);
+  assert.equal(open().refuse(0), null);
+  open().halt("again");
+  assert.equal(open().resume("a"), false);
+  assert.match(open().refuse(0)!, /again/);
+  assert.equal(open().resume("b"), true);
+});
+
 test("trading is off by default and never starts without an owner", () => {
   const owner = "0x00000000000000000000000000000000000000A1";
   assert.equal(loadSettings({}).mode, "watch");
