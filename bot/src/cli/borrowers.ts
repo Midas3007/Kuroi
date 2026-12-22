@@ -39,16 +39,22 @@ while (state.next <= end) {
   const to = Math.min(state.next + STEP - 1, end);
   const ranges: number[] = [];
   for (let b = state.next; b <= to; b += 1000) ranges.push(b);
-  const logs = (
-    await must(
+  const found = await must(
       logNodes,
       ranges.map((b) => ({
         method: "eth_getLogs",
         params: [{ address: ADDR.aavePool, topics: [BORROW], fromBlock: hex(b), toBlock: hex(Math.min(b + 999, to)) }],
       })),
-      { batchSize: 1, perEndpoint: 10, maxAttempts: 60 },
-    )
-  ).flat() as Log[];
+      { batchSize: 1, perEndpoint: 6, maxAttempts: 60 },
+  ).catch((e) => {
+    console.log(`${String(e).slice(0, 80)}. Trying again in 30 s`);
+    return null;
+  });
+  if (!found) {
+    await new Promise((r) => setTimeout(r, 30_000));
+    continue;
+  }
+  const logs = found.flat() as Log[];
   for (const l of logs) users.add(`0x${l.topics[2]!.slice(26)}`);
   state.next = to + 1;
   writeFileSync(progress, JSON.stringify({ next: state.next, users: [...users] }));
