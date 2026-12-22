@@ -1,0 +1,30 @@
+{
+  "name": "kuroi-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/unit.test.ts",
+    "test:fork": "node --test test/engine.fork.test.ts",
+    "typecheck": "tsc --noEmit",
+    "abi": "node scripts/export-abi.ts",
+    "replay": "node src/cli/replay.ts",
+    "rivals": "node src/cli/rivals.ts",
+    "report": "node src/cli/report.ts",
+    "watch": "node --env-file-if-exists=.env src/cli/watch.ts",
+    "census": "node src/cli/census.ts",
+    "losers": "node src/cli/losers.ts",
+    "liquidations": "node src/cli/liquidations.ts",
+    "liqtiming": "node src/cli/liqtiming.ts"
+  },
+  "dependencies": {
+    "viem": "^2.58.15"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  }
+}
