@@ -29,6 +29,17 @@ export const LADDER: readonly Rung[] = [
   { share: 0.65, prior: 0.6 },
 ];
 
+/**
+ * Liquidations are a race to be first, not an auction: over 30 days winners gave up under 1% of the bonus in fees.
+ * These guesses are for the ones still open a block after the price update, the only ones a public node can reach.
+ */
+export const LIQUIDATION_LADDER: readonly Rung[] = [
+  { share: 0.002, prior: 0.1 },
+  { share: 0.01, prior: 0.25 },
+  { share: 0.04, prior: 0.35 },
+  { share: 0.1, prior: 0.4 },
+];
+
 const PRIOR_WEIGHT = 6;
 const HALF_LIFE_MS = 24 * 3600_000;
 
@@ -53,9 +64,9 @@ export class WinRates {
     return { wins: t.wins * k, tries: t.tries * k, at: now };
   }
 
-  rate(route: string, rung: number, now = Date.now()): number {
+  rate(route: string, rung: number, now = Date.now(), ladder = LADDER): number {
     const t = this.faded(`${route}:${rung}`, now);
-    return (t.wins + LADDER[rung]!.prior * PRIOR_WEIGHT) / (t.tries + PRIOR_WEIGHT);
+    return (t.wins + ladder[rung]!.prior * PRIOR_WEIGHT) / (t.tries + PRIOR_WEIGHT);
   }
 
   record(route: string, rung: number, won: boolean, now = Date.now()): void {
@@ -92,15 +103,19 @@ export interface Bid {
   expectedUsd: number;
 }
 
-export function chooseBid(input: BidInput, rates: WinRates, limits: BidLimits): Bid | null {
+export function chooseBid(input: BidInput, rates: WinRates, limits: BidLimits, ladder = LADDER): Bid | null {
   const usdPerWei = input.monUsd / 1e18;
   const gas = Number(input.gasLimit);
   let best: Bid | null = null;
-  for (let rung = 0; rung < LADDER.length; rung++) {
-    const tipWei = BigInt(Math.floor((LADDER[rung]!.share * input.gapUsd) / usdPerWei / gas));
+  // The most tip the fee cap allows. Rungs above it are bid at the cap, and only the first of them is tried.
+  const capWei = Math.floor(limits.maxFeeUsd / usdPerWei / gas - Number(input.baseFeeWei)) - 1000; // rounding
+  if (capWei < 0) return null;
+  for (let rung = 0; rung < ladder.length; rung++) {
+    const wanted = Math.floor((ladder[rung]!.share * input.gapUsd) / usdPerWei / gas);
+    if (rung > 0 && Math.floor((ladder[rung - 1]!.share * input.gapUsd) / usdPerWei / gas) >= capWei) break;
+    const tipWei = BigInt(Math.min(wanted, capWei));
     const feeUsd = gas * Number(input.baseFeeWei + tipWei) * usdPerWei;
-    if (feeUsd > limits.maxFeeUsd) continue;
-    const winRate = rates.rate(input.route, rung);
+    const winRate = rates.rate(input.route, rung, undefined, ladder);
     const expectedUsd = winRate * input.gapUsd - feeUsd;
     if (expectedUsd < limits.minExpectedUsd) continue;
     if (!best || expectedUsd > best.expectedUsd) best = { rung, tipWei, feeUsd, winRate, expectedUsd };

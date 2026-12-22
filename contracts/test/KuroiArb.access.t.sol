@@ -50,6 +50,7 @@ contract KuroiArbAccessTest is Test {
     address owner = makeAddr("owner");
     address executor = makeAddr("executor");
     address core = makeAddr("accountCore");
+    address morpho = makeAddr("morpho");
     MockToken usdc = new MockToken(address(0));
     MockToken base = new MockToken(address(0));
     MockToken wrapper = new MockToken(address(base));
@@ -58,7 +59,15 @@ contract KuroiArbAccessTest is Test {
     KuroiArb arb;
 
     function setUp() public {
-        arb = new KuroiArb(owner, executor, address(pm), core, address(usdc));
+        arb = _deploy(owner, executor);
+    }
+
+    function _deploy(address o, address e) internal returns (KuroiArb) {
+        return new KuroiArb(
+            KuroiArb.Config(o, e, address(pm), core, address(usdc), address(1), address(2), morpho),
+            new KuroiArb.Route[](0),
+            new address[](0)
+        );
     }
 
     function _route() internal view returns (KuroiArb.Route memory) {
@@ -109,16 +118,48 @@ contract KuroiArbAccessTest is Test {
         _expect(who, abi.encodeCall(KuroiArb.unlockCallback, (new bytes(18))), KuroiArb.Unauthorized.selector);
     }
 
+    function testFuzz_liquidationCallbackOnlyFromMorpho(address who) public {
+        vm.assume(who != morpho);
+        _expect(who, abi.encodeCall(KuroiArb.onMorphoLiquidate, (1, new bytes(72))), KuroiArb.Unauthorized.selector);
+    }
+
+    function test_plansExpireAndNeedTheExecutor() public {
+        vm.roll(100);
+        bytes memory late = abi.encodePacked(arb.PLAN(), uint64(99), new bytes(53));
+        _expect(executor, late, KuroiArb.Expired.selector);
+        _expect(owner, late, KuroiArb.Unauthorized.selector);
+        _expect(executor, abi.encodePacked(arb.PLAN(), uint64(100), new bytes(52)), KuroiArb.BadCall.selector);
+    }
+
+    function test_refusesToDeployWithOneKeyForBothRoles() public {
+        vm.expectRevert(KuroiArb.Unauthorized.selector);
+        _deploy(owner, owner);
+        vm.expectRevert(KuroiArb.Unauthorized.selector);
+        _deploy(address(0), executor);
+    }
+
     /// @dev The case that matters: the bot's key has leaked.
     function test_stolenExecutorKeyCannotMoveFundsOrChangeSettings() public {
         usdc.mint(address(arb), 1e6);
         bytes4 no = KuroiArb.Unauthorized.selector;
-        _expect(executor, abi.encodeCall(KuroiArb.sweep, (address(usdc))), no);
-        _expect(executor, abi.encodeCall(KuroiArb.withdrawKuru, (address(usdc), 1)), no);
         _expect(executor, abi.encodeCall(KuroiArb.setExecutor, (executor)), no);
         _expect(executor, abi.encodeCall(KuroiArb.setRoute, (0, _route())), no);
         _expect(executor, abi.encodeCall(KuroiArb.clearRoute, (0)), no);
+        _expect(executor, abi.encodeCall(KuroiArb.setRouter, (executor, true)), no);
         assertEq(usdc.balanceOf(address(arb)), 1e6);
+
+        // It may ask for a sweep, but that only ever pays the owner.
+        vm.prank(executor);
+        arb.sweep(address(usdc));
+        assertEq(usdc.balanceOf(owner), 1e6);
+        assertEq(usdc.balanceOf(executor), 0);
+    }
+
+    function testFuzz_strangersCannotSweep(address who) public {
+        vm.assume(who != owner && who != executor);
+        bytes4 no = KuroiArb.Unauthorized.selector;
+        _expect(who, abi.encodeCall(KuroiArb.sweep, (address(usdc))), no);
+        _expect(who, abi.encodeCall(KuroiArb.withdrawKuru, (address(usdc), 1)), no);
     }
 
     function test_routeApprovalsAreSetAndCleared() public {

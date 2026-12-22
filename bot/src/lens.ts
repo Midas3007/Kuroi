@@ -1,9 +1,8 @@
 import { decodeFunctionResult, encodeFunctionData, type Address, type Hex } from "viem";
+import { GAP_LENS as LENS } from "./bundle.ts";
 import { ADDR, type Route } from "./config.ts";
 import { gapLensAbi, gapLensCode } from "./generated/lens.ts";
 
-/** Any unused address works: the code only exists inside the eth_call. */
-const LENS: Address = "0x4B55524F490000000000000000000000004C454E";
 const NO_FILL = -(2n ** 255n);
 
 export interface Side {

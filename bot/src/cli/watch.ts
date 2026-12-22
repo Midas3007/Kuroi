@@ -3,60 +3,113 @@
 //   pnpm watch                        record gaps, who takes them, and timing
 //   pnpm watch --minutes 5            same, then print a summary and stop
 //
-// Trading needs KUROI_MODE=live and the settings listed in .env.example.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// KUROI_MODE=live trades, once KUROI_OWNER names the wallet that gets the money. See .env.example.
+// KUROI_MODE=retire sends everything to that wallet and stops.
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { privateKeyToAccount } from "viem/accounts";
 import { ARB_FILTERS, findArbs, type Log } from "../arbs.ts";
 import { WinRates } from "../bid.ts";
+import { bundle, unbundle } from "../bundle.ts";
 import { ROUTES } from "../config.ts";
 import { Engine } from "../engine.ts";
 import { HeadRace, type Head } from "../feed.ts";
+import { LiquidationHunter, RfqHunter, type Desk } from "../hunters.ts";
+import { Kyber } from "../kyber.ts";
 import { Ledger } from "../ledger.ts";
 import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
-import { fetchMonUsd, fetchScales, hex, must } from "../market.ts";
+import { LoanBook, type BookState } from "../loans.ts";
+import { fetchScales, hex, must } from "../market.ts";
+import { TOKENS } from "../plan.ts";
+import { Prices } from "../prices.ts";
 import { Endpoint, fastest, host, runAll } from "../rpc.ts";
 import { Safety } from "../safety.ts";
 import { loadSettings } from "../settings.ts";
+import { ensureContract, executorAccount, retire, save } from "../setup.ts";
+import { Shadow } from "../shadow.ts";
 
 const { values } = parseArgs({ options: { minutes: { type: "string" } } });
 const cfg = loadSettings(process.env);
-const nodes = cfg.http.map((u) => new Endpoint(u, 8));
-const logNodes = cfg.logs.map((u) => new Endpoint(u, 4));
+// Free nodes answer about 12 calls a second each. Work that can wait has its own small share of that, so it can
+// never hold up what has to happen inside a block.
+const nodes = cfg.http.map((u) => new Endpoint(u, 8, true));
+const slow = cfg.http.map((u) => new Endpoint(u, 4, true));
+const logNodes = cfg.logs.map((u) => new Endpoint(u, 4, true));
 const ledger = new Ledger(cfg.dataDir, "watch");
 const log = (s: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${s}`);
 
 /** Longest outage to fill in. Older blocks are recorded as missed. */
-const MAX_CATCH_UP = 3000;
+const MAX_CATCH_UP = 1500;
 /** Blocks per sweep for rival trades, and how far behind the head to stay so every node has the logs. */
 const SWEEP = 100;
 const SWEEP_LAG = 10;
 
-const scales = await fetchScales(nodes);
-let monUsd = await fetchMonUsd(nodes);
+mkdirSync(cfg.dataDir, { recursive: true });
+if (cfg.mode === "retire") {
+  await retire(cfg, nodes, executorAccount(cfg), [...Object.values(TOKENS).filter((t) => BigInt(t) !== 0n)], log);
+  log("retired. Set KUROI_MODE=watch or remove the service");
+  // Stay up, so the host does not restart us in a loop.
+  await new Promise((ok) => {
+    process.once("SIGTERM", ok);
+    process.once("SIGINT", ok);
+  });
+  process.exit(0);
+}
+
+const scales = await fetchScales(slow);
+const prices = new Prices(slow);
+await prices.start();
 
 let engine: Engine | null = null;
-if (cfg.live) {
-  const ratesPath = join(cfg.dataDir, "winrates.json");
-  mkdirSync(cfg.dataDir, { recursive: true });
-  const rates = new WinRates(existsSync(ratesPath) ? JSON.parse(readFileSync(ratesPath, "utf8")) : {});
-  const safety = new Safety(cfg.live, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
-  const account = privateKeyToAccount(cfg.live.key);
-  engine = await Engine.create(
-    {
-      live: cfg.live, account, nodes, scales, safety, rates,
+let starting = false;
+/** Deploys the contract if there is none yet, then starts trading. Called again each minute until it works. */
+async function goLive(): Promise<void> {
+  if (engine || starting) return;
+  starting = true;
+  try {
+    const account = executorAccount(cfg);
+    const c = await ensureContract(cfg, nodes, account, log);
+    if ("waiting" in c) return log(`WAITING FOR MONEY: ${c.waiting}. Watching meanwhile`);
+    const ratesPath = join(cfg.dataDir, "winrates.json");
+    const rates = new WinRates(existsSync(ratesPath) ? JSON.parse(readFileSync(ratesPath, "utf8")) : {});
+    const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
+    engine = await Engine.create({
+      live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, prices, safety, rates,
       sendNodes: cfg.send.map((u) => new Endpoint(u, 20)),
       ledger: new Ledger(cfg.dataDir, "trades"),
-      saveRates: (r) => writeFileSync(ratesPath, JSON.stringify(r)),
-    },
-    monUsd,
-  );
-  log(`LIVE as ${account.address}, routes ${engine.routeNames.join(" ")}, daily loss limit $${cfg.live.dailyLossUsd}`);
-  if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Delete ${join(cfg.dataDir, "safety.json")} to clear.`);
-} else log("watching only: nothing can be sent");
+      saveRates: (r) => save(ratesPath, JSON.stringify(r)),
+    });
+    desk.shadow = new Shadow(nodes, c.address);
+    log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, daily loss limit $${cfg.limits.dailyLossUsd}`);
+    if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Delete ${join(cfg.dataDir, "safety.json")} to clear.`);
+  } finally {
+    starting = false;
+  }
+}
 
-const call = scanCall(ROUTES, cfg.live ? { maxIn: BigInt(Math.floor(cfg.live.maxTradeUsd * 1e6)) } : {});
+let newest = 0;
+let baseFee = 0n;
+const desk: Desk = {
+  nodes, logNodes, prices, ledger, log,
+  shadow: new Shadow(nodes, null),
+  kyber: new Kyber(),
+  head: () => newest,
+  fire: async (kind, o) => (engine ? engine.onOutcome(kind, o, newest, baseFee) : null),
+};
+
+const loansPath = join(cfg.dataDir, "loans.json");
+let hunter: LiquidationHunter | null = null;
+let book: LoanBook | null = null;
+if (cfg.strategies.has("liquidations")) {
+  const read = (p: string | URL): BookState => JSON.parse(readFileSync(p, "utf8"));
+  book = new LoanBook(nodes, slow, prices, read(existsSync(loansPath) ? loansPath : new URL("../../seed/aave-borrowers.json", import.meta.url)));
+  hunter = new LiquidationHunter(desk, book);
+}
+const rfq = cfg.strategies.has("rfq") ? new RfqHunter(desk, cfg.limits.maxTradeUsd) : null;
+
+if (cfg.mode === "watch") log("watching only: nothing can be sent");
+
+const call = scanCall(ROUTES, cfg.mode === "live" ? { maxIn: BigInt(Math.floor(cfg.limits.maxTradeUsd * 1e6)) } : {});
 const statePath = join(cfg.dataDir, "last-block.json");
 let last = existsSync(statePath) ? Number(JSON.parse(readFileSync(statePath, "utf8"))) : 0;
 let swept = 0;
@@ -103,9 +156,9 @@ async function catchUp(from: number, to: number): Promise<void> {
     ledger.write({ type: "missed", from, to: start - 1 });
   }
   const blocks = Array.from({ length: to - start + 1 }, (_, i) => start + i);
-  const res = await runAll(nodes, blocks.map((b) => ({ method: "eth_call", params: [call, hex(b), LENS_OVERRIDE] })), {
-    batchSize: 20,
-    perEndpoint: 2,
+  const res = await runAll(slow, blocks.map((b) => ({ method: "eth_call", params: [call, hex(b), LENS_OVERRIDE] })), {
+    batchSize: 4,
+    perEndpoint: 1,
   });
   res.forEach((r, i) => {
     if (typeof r.result === "string") record(decodeScan(r.result as `0x${string}`), null, null);
@@ -118,15 +171,23 @@ async function catchUp(from: number, to: number): Promise<void> {
 }
 
 async function scanHead(head: Head): Promise<void> {
-  const req = { method: "eth_call", params: [call, hex(head.number), LENS_OVERRIDE] };
+  const loans = book?.hotChecks();
+  const req = bundle([call, ...(loans?.reads ?? [])], hex(head.number));
   // The node we ask can be a moment behind the one that announced the block.
   for (let i = 0; i < 6; i++) {
     const r = await fastest(nodes, req).catch(() => null);
     if (typeof r === "string") {
+      const [scan, ...health] = unbundle(r);
+      if (loans && loans.reads.length > 0) {
+        // Loans first: one liquidation is worth days of arbitrage.
+        const under = loans.decode(health);
+        background("loans", hunter!.onUnder(under, head.number));
+      }
+      if (!scan) throw new Error("the price scan reverted");
       const ms = Date.now() - head.at;
       totals.scanMs.push(ms);
-      const snapshot = decodeScan(r as `0x${string}`);
-      if (engine && head.number === newest) {
+      const snapshot = decodeScan(scan);
+      if (engine && cfg.strategies.has("dex") && head.number === newest) {
         const hash = await engine.onSnapshot(snapshot, head.baseFee);
         if (hash) log(`sent ${hash}`);
       }
@@ -134,6 +195,7 @@ async function scanHead(head: Head): Promise<void> {
       return;
     }
     await new Promise((ok) => setTimeout(ok, 40));
+    if (newest > head.number + 2) break;
   }
   await catchUp(head.number, head.number);
 }
@@ -165,12 +227,12 @@ async function sweepTo(to: number): Promise<void> {
     )
   ).flat() as Log[];
   const arbs = findArbs(logs, scales);
-  const receipts = await must(nodes, arbs.map((a) => ({ method: "eth_getTransactionReceipt", params: [a.hash] })));
+  const receipts = await must(slow, arbs.map((a) => ({ method: "eth_getTransactionReceipt", params: [a.hash] })), { batchSize: 4 });
   arbs.forEach((a, i) => {
     const r = receipts[i];
     const gwei = Number(r.effectiveGasPrice) / 1e9;
     const gas = Number(r.gasUsed);
-    const fee = gas * gwei * 1e-9 * monUsd;
+    const fee = gas * gwei * 1e-9 * prices.monUsd;
     totals.arbs++;
     totals.arbUsd += a.gross;
     ledger.write({ type: "arb", ...a, from: r.from, to: r.to, gas, gwei, idx: Number(r.transactionIndex), fee });
@@ -178,29 +240,58 @@ async function sweepTo(to: number): Promise<void> {
   });
 }
 
+const lastError = new Map<string, number>();
 const background = (name: string, p: Promise<unknown>) =>
   p.catch((e) => {
     ledger.write({ type: "error", where: name, message: String(e).slice(0, 200) });
+    // Work repeats every block, so an outage would otherwise fill the log with one line.
+    if (Date.now() - (lastError.get(name) ?? 0) < 30_000) return;
+    lastError.set(name, Date.now());
     log(`${name}: ${String(e).slice(0, 120)}`);
   });
 
-let newest = 0;
+/** Blocks between full looks at every loan: about a minute. */
+const RERANK = 200;
+/** Morpho's list of positions, about every 20 minutes. */
+const RELIST = 4000;
+let started = false;
+
+async function startLoans(block: number): Promise<void> {
+  if (!book || !hunter) return;
+  await book.loadMorpho();
+  await hunter.refresh(block);
+  log(`${book.total} open loans over $10, ${book.hot.length} close to the line`);
+  await hunter.catchUp(block - SWEEP_LAG);
+  await hunter.refresh(block);
+}
+
 const feed = new HeadRace(cfg.ws, (head) => {
   newest = head.number;
+  baseFee = head.baseFee;
   // After a restart, also look up who traded while we were away.
   swept ||= last > 0 ? Math.max(last, head.number - MAX_CATCH_UP) : head.number - SWEEP_LAG - 1;
   if (last > 0 && head.number > last + 1) background("catch-up", catchUp(last + 1, head.number - 1));
   last = head.number;
   background("scan", scanHead(head));
   if (engine) background("settle", engine.onHead(head.number));
-  if (head.number % SWEEP === 0) {
-    writeFileSync(statePath, String(last));
-    background("sweep", sweep(head.number - SWEEP_LAG));
-    background("price", fetchMonUsd(nodes).then((p) => {
-      monUsd = p;
-      if (engine) engine.monUsd = p;
-    }));
+  if (!started) {
+    started = true;
+    background("loans", startLoans(head.number));
+    if (rfq) background("rfq", rfq.run());
   }
+  if (head.number % SWEEP === 0) {
+    save(statePath, String(last));
+    background("sweep", sweep(head.number - SWEEP_LAG));
+    background("price", prices.refresh());
+  }
+  if (head.number % RERANK === 0) {
+    if (cfg.mode === "live" && !engine) background("setup", goLive());
+    if (hunter && book) {
+      const b = book;
+      background("loans", hunter.catchUp(head.number - SWEEP_LAG).then(() => hunter!.refresh(head.number)).then(() => save(loansPath, JSON.stringify(b))));
+    }
+  }
+  if (book && head.number % RELIST === 0) background("morpho", book.loadMorpho());
 });
 
 function summary(): void {
@@ -211,6 +302,15 @@ function summary(): void {
       `${totals.arbs} rival arbs worth $${totals.arbUsd.toFixed(2)}, scan p50 ${q(0.5)} ms p95 ${q(0.95)} ms`,
   );
   totals.scanMs = [];
+  if (hunter && book) {
+    const h = hunter.totals;
+    log(`  loans: ${book.total} open, ${book.hot.length} watched closely; ${h.seen} went under, ${h.profitable} worth taking ($${h.usd.toFixed(2)}), ${h.sent} sent`);
+  }
+  if (rfq) {
+    const q = rfq.totals;
+    const top = [...q.best].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, b]) => `${n} ${b.toFixed(1)} bps`);
+    log(`  quotes: ${q.checks} checked, ${q.failed} unanswered, ${q.above} above cost, ${q.profitable} worth taking ($${q.usd.toFixed(2)}), ${q.sent} sent; best ${top.join(", ")}`);
+  }
   for (const [name, s] of feed.stats)
     log(`  ${name}: first ${s.first}, ${s.copies ? `else ${(s.lagMs / s.copies).toFixed(0)} ms behind` : "no copies"}, reopened ${s.reconnects}`);
   ledger.write({ type: "feed", at: Date.now(), nodes: Object.fromEntries(feed.stats) });
@@ -220,7 +320,9 @@ const every = setInterval(summary, 10 * 60_000);
 function stop(): void {
   clearInterval(every);
   feed.stop();
-  if (last) writeFileSync(statePath, String(last));
+  rfq?.stop();
+  if (last) save(statePath, String(last));
+  if (book && book.total > 0) save(loansPath, JSON.stringify(book));
   // Let the last reads finish before leaving.
   setTimeout(() => {
     summary();
@@ -232,4 +334,5 @@ process.on("SIGTERM", stop);
 if (values.minutes) setTimeout(stop, Number(values.minutes) * 60_000);
 
 log(`${ROUTES.length} routes, ${cfg.ws.length} block feeds (${cfg.ws.map(host).join(", ")})`);
+if (cfg.mode === "live") await goLive().catch((e) => log(`setup: ${String(e).slice(0, 200)}`));
 feed.start();

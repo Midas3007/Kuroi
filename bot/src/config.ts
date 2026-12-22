@@ -9,6 +9,10 @@ export const ADDR = {
   v4Quoter: "0xa222Dd357A9076d1091Ed6Aa2e16C9742dD26891",
   stateView: "0x77395F3b2E73aE90843717371294fa97cC419D64",
   accountCore: "0x264123a9B96Cc1193944cC25C188f1bD3dFa670e",
+  wmon: "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A",
+  aavePool: "0x80F00661b13CC5F6ccd3885bE7b4C9c67545D585",
+  morpho: "0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee",
+  kyberRouter: "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5",
   withdrawalLimiter: "0xF059F4AAb49Bd3AFB62134145EeAF38Fe103F0eA",
 } as const satisfies Record<string, Address>;
 
@@ -76,6 +80,7 @@ export const PUBLIC_HTTP = [
   "https://rpc-mainnet.monadinfra.com",
   "https://rpc.monad.xyz",
   "https://rpc1.monad.xyz",
+  "https://rpc3.monad.xyz",
 ];
 
 export const PUBLIC_WS = [

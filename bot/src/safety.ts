@@ -52,6 +52,12 @@ export class Safety {
     return null;
   }
 
+  /** How much more may be lost today. */
+  leftUsd(): number {
+    this.roll();
+    return this.limits.dailyLossUsd + this.state.netUsd;
+  }
+
   record(netUsd: number, won: boolean): void {
     this.roll();
     this.state.netUsd += netUsd;

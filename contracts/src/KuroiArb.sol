@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {IERC20, IERC4626} from "./interfaces/IERC20.sol";
+import {IERC20, IERC4626, IWMON} from "./interfaces/IERC20.sol";
 import {IKuruAccountCore, IKuruOrderBook} from "./interfaces/IKuru.sol";
+import {IAavePool, IMorpho, MarketParams} from "./interfaces/ILending.sol";
+import {IUniswapV3Pool} from "./interfaces/IUniswapV3.sol";
 import {IPoolManager, PoolKey, SwapParams} from "./interfaces/IUniswapV4.sol";
 
 /// @title KuroiArb
-/// @notice Atomic arbitrage between Kuru Spot V2 and Uniswap v4 on Monad, both directions, no capital needed.
-/// @dev USDC (or base) is borrowed from the v4 PoolManager at zero fee, traded on both venues and repaid inside
-///      one `unlock`. If the round trip does not clear `minProfit`, the whole transaction reverts.
+/// @notice Three strategies on Monad, all atomic and none needing capital:
+///         1. Kuru Spot V2 against Uniswap v4, both directions.
+///         2. A signed quote from an approved router against Kuru or v4.
+///         3. Aave v3 and Morpho Blue liquidations, selling the collateral on the spot.
+/// @dev Money is borrowed from the v4 PoolManager at zero fee and repaid inside one `unlock`. If the trade does not
+///      clear `minProfit`, the whole transaction reverts.
 ///
-///      Two keys. `owner` (cold) picks the routes, takes profits out and can replace or revoke the executor.
-///      `executor` (hot, held by the bot) can only fire trades on routes the owner approved. A stolen executor
-///      key cannot withdraw anything, add a route, or name a token or contract of its own.
+///      Two keys. `owner` (cold) picks the routes and routers, takes profits out and can replace or revoke the
+///      executor. `executor` (hot, held by the bot) can only fire trades. A stolen executor key cannot withdraw what
+///      is held here: every step spends only what the step before it produced, and the first spends borrowed money
+///      that must be paid back. It could still waste its own gas, or fire trades that hand future profit to someone
+///      else, so revoke it at once if it leaks.
 contract KuroiArb {
     error Unauthorized();
     error Expired();
@@ -21,7 +28,10 @@ contract KuroiArb {
     error Unprofitable();
     error TransferFailed();
 
+    /// @notice Every successful trade logs what it kept, so the bot can book results from receipts.
+    event Profit(address indexed token, uint256 amount);
     event ExecutorSet(address indexed executor);
+    event RouterSet(address indexed router, bool allowed);
     event RouteSet(uint256 indexed id, address indexed market, address base, address wrapper, uint24 fee);
 
     struct Route {
@@ -38,55 +48,123 @@ contract KuroiArb {
     uint256 public constant MAX_ROUTES = 32;
     /// @dev First four bytes of a trade call. The rest is packed, see `fallback`.
     bytes4 public constant TRADE = 0xf5000001;
+    bytes4 public constant PLAN = 0xf5000002;
+
+    // What a plan does with the borrowed money before the hops.
+    uint8 internal constant KIND_SWAP = 0;
+    uint8 internal constant KIND_AAVE = 1;
+    uint8 internal constant KIND_MORPHO = 2;
+    /// @dev The same without holding the v4 lock: v4 hops are off, but a router may go through v4 itself.
+    uint8 internal constant KIND_MORPHO_DIRECT = 3;
+
+    // Hop types. Each hop is: type (1) | token out (20) | the fields listed here.
+    uint8 internal constant HOP_V4 = 0; // fee (3) | tick spacing (3)
+    uint8 internal constant HOP_KURU = 1; // market (20)
+    uint8 internal constant HOP_ROUTER = 2; // router (20) | length (2) | calldata
+    uint8 internal constant HOP_CURVE = 3; // pool (20) | coin in (1) | coin out (1)
+    uint8 internal constant HOP_WMON = 4; // nothing: wraps or unwraps MON
+    uint8 internal constant HOP_VAULT = 5; // nothing: token out is the ERC-4626 vault, or the vault's asset
+    uint8 internal constant HOP_V3 = 6; // pool (20)
+    uint8 internal constant HOP_SPLIT = 7; // share in bps (2) | length (2) | hops that spend that share
 
     address public immutable owner;
     IPoolManager public immutable poolManager;
     IKuruAccountCore public immutable accountCore;
     address public immutable usdc;
+    address public immutable wmon;
+    IAavePool public immutable aave;
+    IMorpho public immutable morpho;
+
+    struct Config {
+        address owner;
+        address executor;
+        address poolManager;
+        address accountCore;
+        address usdc;
+        address wmon;
+        address aave;
+        address morpho;
+    }
 
     // Monad charges a cold read per 128-slot page, not per slot. The executor (slot 0) and all routes
     // (slots 1-96) sit in one page, so checking the caller and loading a route costs a single cold read.
     address public executor;
     Route[MAX_ROUTES] internal _routes;
+    /// @notice Contracts a plan may call with calldata made off-chain, such as an aggregator's router.
+    mapping(address => bool) public isRouter;
+
+    modifier eitherKey() {
+        if (msg.sender != owner && msg.sender != executor) revert Unauthorized();
+        _;
+    }
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
         _;
     }
 
-    constructor(address _owner, address _executor, address _poolManager, address _accountCore, address _usdc) {
-        owner = _owner;
-        executor = _executor;
-        poolManager = IPoolManager(_poolManager);
-        accountCore = IKuruAccountCore(_accountCore);
-        usdc = _usdc;
-        _approve(_usdc, _accountCore, type(uint256).max);
-        emit ExecutorSet(_executor);
+    /// @dev Routes and routers are set here so that the hot key can deploy while `owner` stays offline.
+    constructor(Config memory c, Route[] memory initialRoutes, address[] memory routers) {
+        if (c.owner == address(0) || c.owner == c.executor) revert Unauthorized();
+        owner = c.owner;
+        executor = c.executor;
+        poolManager = IPoolManager(c.poolManager);
+        accountCore = IKuruAccountCore(c.accountCore);
+        usdc = c.usdc;
+        wmon = c.wmon;
+        aave = IAavePool(c.aave);
+        morpho = IMorpho(c.morpho);
+        _approve(c.usdc, c.accountCore, type(uint256).max);
+        emit ExecutorSet(c.executor);
+        for (uint256 i; i < initialRoutes.length; ++i) {
+            _setRoute(i, initialRoutes[i], c.usdc, c.accountCore);
+        }
+        for (uint256 i; i < routers.length; ++i) {
+            isRouter[routers[i]] = true;
+            emit RouterSet(routers[i], true);
+        }
     }
 
     receive() external payable {}
 
     // ─── Trading ────────────────────────────────────────────────────────────────────────────────────────
 
-    /// @notice Packed trade call, 30 bytes:
+    /// @notice Two packed calls.
+    ///
+    ///         A Kuru/v4 trade on a saved route, 30 bytes:
     ///         [0:4] TRADE | [4] route id | [5] 1 = buy on Kuru first, 0 = buy on v4 first
     ///         [6:14] USDC in | [14:22] minimum USDC profit | [22:30] last valid block
+    ///
+    ///         A plan, any length:
+    ///         [0:4] PLAN | [4:12] last valid block | [12] kind | [13:33] token | [33:49] amount borrowed
+    ///         [49:65] minimum profit in token | then by kind:
+    ///         swap:   hops
+    ///         Aave:   collateral (20) | user (20) | hops
+    ///         Morpho: market id (32) | borrower (20) | collateral to seize (16) | shares to repay (32) | hops
     fallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != executor) revert Unauthorized();
-        if (data.length != 30 || bytes4(data[0:4]) != TRADE) revert BadCall();
-        if (block.number > uint64(bytes8(data[22:30]))) revert Expired();
-        return poolManager.unlock(data[4:22]);
+        if (data.length == 30 && bytes4(data[0:4]) == TRADE) {
+            if (block.number > uint64(bytes8(data[22:30]))) revert Expired();
+            return poolManager.unlock(data[4:22]);
+        }
+        if (data.length < 65 || bytes4(data[0:4]) != PLAN) revert BadCall();
+        if (block.number > uint64(bytes8(data[4:12]))) revert Expired();
+        if (uint8(data[12]) == KIND_MORPHO_DIRECT) return abi.encode(_plan(data[12:]));
+        return poolManager.unlock(data[12:]);
     }
 
     /// @dev Only reachable while this contract holds the PoolManager lock: v4 always calls back the address that
     ///      called `unlock`, and only `fallback` above does that.
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != address(poolManager)) revert Unauthorized();
+        // A plan is never this short: its fixed part alone is 53 bytes.
+        if (data.length != 18) return abi.encode(_plan(data));
         Route memory r = _routes[uint8(data[0])];
         if (r.market == address(0)) revert UnknownRoute();
         uint256 amountIn = uint64(bytes8(data[2:10]));
         uint256 minProfit = uint64(bytes8(data[10:18]));
         uint256 profit = data[1] == 0x01 ? _kuruFirst(r, amountIn, minProfit) : _v4First(r, amountIn, minProfit);
+        emit Profit(usdc, profit);
         return abi.encode(profit);
     }
 
@@ -162,6 +240,216 @@ contract KuroiArb {
         out = uint256(uint128(zeroForOne ? int128(delta) : int128(delta >> 128)));
     }
 
+    // ─── Plans ──────────────────────────────────────────────────────────────────────────────────────────
+
+    /// @dev Profit is measured on the contract's own balance of `token`, after the loan is repaid.
+    function _plan(bytes calldata p) internal returns (uint256 profit) {
+        uint8 kind = uint8(p[0]);
+        address token = address(bytes20(p[1:21]));
+        uint256 amount = uint128(bytes16(p[21:37]));
+        uint256 minProfit = uint128(bytes16(p[37:53]));
+        uint256 before = _balance(token);
+        if (amount > 0) poolManager.take(token, address(this), amount);
+
+        if (kind == KIND_SWAP) {
+            _hops(p[53:], token, amount);
+        } else if (kind == KIND_AAVE) {
+            _aave(token, amount, p[53:]);
+        } else if (kind == KIND_MORPHO || kind == KIND_MORPHO_DIRECT) {
+            _morpho(token, p[53:]);
+        } else {
+            revert BadCall();
+        }
+
+        if (amount > 0) _pay(token, amount);
+        uint256 afterwards = _balance(token);
+        if (afterwards < before + minProfit) revert Unprofitable();
+        profit = afterwards - before;
+        emit Profit(token, profit);
+    }
+
+    function _aave(address debt, uint256 amount, bytes calldata p) internal {
+        address collateral = address(bytes20(p[0:20]));
+        uint256 held = _balance(collateral);
+        _approve(debt, address(aave), amount);
+        aave.liquidationCall(collateral, debt, address(bytes20(p[20:40])), amount, false);
+        // Aave takes less than `amount` when the loan is smaller.
+        _approve(debt, address(aave), 0);
+        // Nothing to sell when the collateral is the debt token itself.
+        if (collateral != debt) _hops(p[40:], collateral, _balance(collateral) - held);
+    }
+
+    function _morpho(address loan, bytes calldata p) internal {
+        MarketParams memory m = morpho.idToMarketParams(bytes32(p[0:32]));
+        if (m.loanToken != loan) revert BadCall();
+        bytes memory data = abi.encodePacked(loan, m.collateralToken, _balance(m.collateralToken), p[100:]);
+        morpho.liquidate(m, address(bytes20(p[32:52])), uint128(bytes16(p[52:68])), uint256(bytes32(p[68:100])), data);
+    }
+
+    /// @dev Morpho hands over the collateral first and collects the debt after this returns. It only ever calls back
+    ///      the address that called `liquidate`, and only `_morpho` does that.
+    function onMorphoLiquidate(uint256 repaid, bytes calldata data) external {
+        if (msg.sender != address(morpho)) revert Unauthorized();
+        address collateral = address(bytes20(data[20:40]));
+        _hops(data[72:], collateral, _balance(collateral) - uint256(bytes32(data[40:72])));
+        _approve(address(bytes20(data[0:20])), address(morpho), repaid);
+    }
+
+    /// @dev Runs a chain of swaps, each spending exactly what the previous one produced.
+    function _hops(bytes calldata h, address token, uint256 amount) internal {
+        uint256 i;
+        while (i < h.length) {
+            uint8 kind = uint8(h[i]);
+            address next = address(bytes20(h[i + 1:i + 21]));
+            i += 21;
+            if (kind == HOP_SPLIT) {
+                // Sell part of what we hold along another path, then carry on here with the rest.
+                uint256 part = (amount * uint16(bytes2(h[i:i + 2]))) / 10_000;
+                uint256 end = i + 4 + uint16(bytes2(h[i + 2:i + 4]));
+                _hops(h[i + 4:end], token, part);
+                amount -= part;
+                i = end;
+                continue;
+            }
+            if (kind == HOP_V4) {
+                amount = _hopV4(token, next, uint24(bytes3(h[i:i + 3])), int24(uint24(bytes3(h[i + 3:i + 6]))), amount);
+                i += 6;
+            } else if (kind == HOP_KURU) {
+                amount = _hopKuru(address(bytes20(h[i:i + 20])), token, next, amount);
+                i += 20;
+            } else if (kind == HOP_WMON) {
+                if (token == address(0) && next == wmon) IWMON(wmon).deposit{value: amount}();
+                else if (token == wmon && next == address(0)) IWMON(wmon).withdraw(amount);
+                else revert BadCall();
+            } else {
+                uint256 held = _balance(next);
+                if (kind == HOP_ROUTER) {
+                    uint256 end = i + 22 + uint16(bytes2(h[i + 20:i + 22]));
+                    address router = address(bytes20(h[i:i + 20]));
+                    if (!isRouter[router]) revert BadCall();
+                    _spend(router, token, amount, h[i + 22:end]);
+                    i = end;
+                } else if (kind == HOP_CURVE) {
+                    bytes memory data = abi.encodeWithSignature(
+                        "exchange(int128,int128,uint256,uint256)",
+                        int128(uint128(uint8(h[i + 20]))),
+                        int128(uint128(uint8(h[i + 21]))),
+                        amount,
+                        0
+                    );
+                    _spend(address(bytes20(h[i:i + 20])), token, amount, data);
+                    i += 22;
+                } else if (kind == HOP_V3) {
+                    _hopV3(address(bytes20(h[i:i + 20])), token, next, amount);
+                    i += 20;
+                } else if (kind == HOP_VAULT) {
+                    _hopVault(token, next, amount);
+                } else {
+                    revert BadCall();
+                }
+                amount = _balance(next) - held;
+            }
+            token = next;
+        }
+    }
+
+    function _hopV4(address token, address next, uint24 fee, int24 tickSpacing, uint256 amount)
+        internal
+        returns (uint256 out)
+    {
+        bool zeroForOne = token < next;
+        PoolKey memory key = PoolKey(zeroForOne ? token : next, zeroForOne ? next : token, fee, tickSpacing, address(0));
+        uint160 limit = zeroForOne ? 4295128740 : 1461446703485210103287273052203988822378723970341;
+        int256 delta = poolManager.swap(key, SwapParams(zeroForOne, -int256(amount), limit), "");
+        // The pool can run out of liquidity before taking everything, so pay what it asks for.
+        _pay(token, uint256(-int256(zeroForOne ? int128(delta >> 128) : int128(delta))));
+        out = uint256(uint128(zeroForOne ? int128(delta) : int128(delta >> 128)));
+        poolManager.take(next, address(this), out);
+    }
+
+    /// @dev Counts what reached our Kuru account rather than what `market` says, so a made-up market address cannot
+    ///      be used to pull out profit that was already there.
+    function _hopKuru(address market, address token, address next, uint256 amount) internal returns (uint256 out) {
+        accountCore.deposit{value: token == address(0) ? amount : 0}(address(this), token, amount);
+        uint40 account = accountCore.rootAccountIdOf(address(this));
+        uint256 held = accountCore.getBalance(account, next);
+        IKuruOrderBook(market).swap(account, token == usdc, uint128(amount), 1, type(uint64).max);
+        out = accountCore.getBalance(account, next) - held;
+        accountCore.withdraw(account, next, out, address(this));
+    }
+
+    function _hopV3(address pool, address token, address next, uint256 amount) internal {
+        // Lets this pool, once, collect up to `amount` of `token`.
+        assembly {
+            tstore(0, pool)
+            tstore(1, amount)
+        }
+        bool zeroForOne = token < next;
+        uint160 limit = zeroForOne ? 4295128740 : 1461446703485210103287273052203988822378723970341;
+        IUniswapV3Pool(pool).swap(address(this), zeroForOne, int256(amount), limit, abi.encode(token));
+        assembly {
+            tstore(0, 0)
+        }
+    }
+
+    function uniswapV3SwapCallback(int256 amount0, int256 amount1, bytes calldata data) external {
+        _payV3(amount0, amount1, data);
+    }
+
+    function pancakeV3SwapCallback(int256 amount0, int256 amount1, bytes calldata data) external {
+        _payV3(amount0, amount1, data);
+    }
+
+    function _payV3(int256 amount0, int256 amount1, bytes calldata data) internal {
+        address pool;
+        uint256 allowed;
+        assembly {
+            pool := tload(0)
+            allowed := tload(1)
+            tstore(0, 0)
+        }
+        uint256 owed = uint256(amount0 > 0 ? amount0 : amount1);
+        if (msg.sender != pool || owed > allowed) revert Unauthorized();
+        _call(abi.decode(data, (address)), abi.encodeCall(IERC20.transfer, (pool, owed)));
+    }
+
+    /// @dev Relies on the approval `setRoute` gave the vault, so only vaults the owner chose can be entered.
+    function _hopVault(address token, address next, uint256 amount) internal {
+        // Exactly one side is the vault. `asset()` on a plain token reverts or returns nothing.
+        (bool ok, bytes memory ret) = next.staticcall(abi.encodeCall(IERC4626.asset, ()));
+        if (ok && ret.length == 32 && abi.decode(ret, (address)) == token) {
+            IERC4626(next).deposit(amount, address(this));
+        } else {
+            IERC4626(token).redeem(amount, address(this), address(this));
+        }
+    }
+
+    /// @dev Lets `target` take exactly `amount` of `token` for the length of one call.
+    function _spend(address target, address token, uint256 amount, bytes memory data) internal {
+        if (token != address(0)) _approve(token, target, amount);
+        (bool ok, bytes memory ret) = target.call{value: token == address(0) ? amount : 0}(data);
+        if (!ok) {
+            assembly {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+        if (token != address(0)) _approve(token, target, 0);
+    }
+
+    function _pay(address token, uint256 amount) internal {
+        if (token == address(0)) {
+            poolManager.settle{value: amount}();
+        } else {
+            poolManager.sync(token);
+            _call(token, abi.encodeCall(IERC20.transfer, (address(poolManager), amount)));
+            poolManager.settle();
+        }
+    }
+
+    function _balance(address token) internal view returns (uint256) {
+        return token == address(0) ? address(this).balance : IERC20(token).balanceOf(address(this));
+    }
+
     // ─── Owner ──────────────────────────────────────────────────────────────────────────────────────────
 
     /// @notice Replace the trading key. address(0) stops all trading at once.
@@ -172,13 +460,23 @@ contract KuroiArb {
 
     /// @notice Add or change a route. The approvals it needs are set here, so trades never pay for them.
     function setRoute(uint256 id, Route calldata r) external onlyOwner {
+        _setRoute(id, r, usdc, address(accountCore));
+    }
+
+    /// @notice Allow or stop plans calling `router`. Never allow a token, or anything that can move our approvals.
+    function setRouter(address router, bool allowed) external onlyOwner {
+        isRouter[router] = allowed;
+        emit RouterSet(router, allowed);
+    }
+
+    function _setRoute(uint256 id, Route memory r, address _usdc, address _accountCore) internal {
         if (r.market == address(0) || IKuruOrderBook(r.market).baseToken() != r.base) revert BadCall();
-        if (IKuruOrderBook(r.market).quoteToken() != usdc) revert BadCall();
+        if (IKuruOrderBook(r.market).quoteToken() != _usdc) revert BadCall();
         if (r.wrapper != address(0)) {
             if (IERC4626(r.wrapper).asset() != r.base) revert BadCall();
             _approve(r.base, r.wrapper, type(uint256).max);
         }
-        if (r.base != address(0)) _approve(r.base, address(accountCore), type(uint256).max);
+        if (r.base != address(0)) _approve(r.base, _accountCore, type(uint256).max);
         _routes[id] = r;
         emit RouteSet(id, r.market, r.base, r.wrapper, r.fee);
     }
@@ -192,7 +490,8 @@ contract KuroiArb {
     }
 
     /// @notice Send this contract's balance of `token` to the owner. address(0) is native MON.
-    function sweep(address token) external onlyOwner {
+    /// @dev    Either key may ask, because the money can only go to the owner.
+    function sweep(address token) external eitherKey {
         if (token == address(0)) {
             (bool sent,) = owner.call{value: address(this).balance}("");
             if (!sent) revert TransferFailed();
@@ -202,7 +501,7 @@ contract KuroiArb {
     }
 
     /// @notice Send part of this contract's Kuru balance to the owner. Kuru's own withdrawal limits apply.
-    function withdrawKuru(address token, uint256 amount) external onlyOwner {
+    function withdrawKuru(address token, uint256 amount) external eitherKey {
         accountCore.withdraw(accountCore.rootAccountIdOf(address(this)), token, amount, owner);
     }
 

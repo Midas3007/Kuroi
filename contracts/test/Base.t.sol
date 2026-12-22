@@ -13,6 +13,9 @@ abstract contract ForkBase is Test {
     address constant USDC = 0x754704Bc059F8C67012fEd69BC8A327a5aafb603;
     address constant POOL_MANAGER = 0x188d586Ddcf52439676Ca21A244753fA19F9Ea8e;
     address constant ACCOUNT_CORE = 0x264123a9B96Cc1193944cC25C188f1bD3dFa670e;
+    address constant WMON = 0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A;
+    address constant AAVE = 0x80F00661b13CC5F6ccd3885bE7b4C9c67545D585;
+    address constant MORPHO = 0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee;
     IV4Quoter constant QUOTER = IV4Quoter(0xa222Dd357A9076d1091Ed6Aa2e16C9742dD26891);
 
     uint256 constant WETH = 0;
@@ -23,18 +26,35 @@ abstract contract ForkBase is Test {
 
     address owner = makeAddr("owner");
     address executor = makeAddr("executor");
+    /// @dev Approved as a router. Tests put code here.
+    address router = makeAddr("router");
     KuroiArb arb;
     GapLens lens;
 
     function _fork(uint256 blockNumber) internal {
         vm.createSelectFork(vm.envOr("MONAD_RPC_URL", string("https://rpc-mainnet.monadinfra.com")), blockNumber);
+        _deploy();
+    }
+
+    /// @dev State just before the given transaction, inside its block.
+    function _forkAt(bytes32 txHash) internal {
+        vm.createSelectFork(vm.envOr("MONAD_RPC_URL", string("https://rpc-mainnet.monadinfra.com")), txHash);
+        _deploy();
+    }
+
+    function _deploy() private {
         lens = new GapLens();
-        arb = new KuroiArb(owner, executor, POOL_MANAGER, ACCOUNT_CORE, USDC);
-        vm.startPrank(owner);
+        KuroiArb.Route[] memory rs = new KuroiArb.Route[](5);
         for (uint256 i; i < 5; ++i) {
-            arb.setRoute(i, route(i));
+            rs[i] = route(i);
         }
-        vm.stopPrank();
+        address[] memory routers = new address[](1);
+        routers[0] = address(router);
+        // As in production, the hot key deploys and the owner only appears as an address.
+        vm.prank(executor);
+        arb = new KuroiArb(
+            KuroiArb.Config(owner, executor, POOL_MANAGER, ACCOUNT_CORE, USDC, WMON, AAVE, MORPHO), rs, routers
+        );
     }
 
     function route(uint256 id) internal pure returns (KuroiArb.Route memory) {

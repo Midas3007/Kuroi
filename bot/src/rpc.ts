@@ -20,21 +20,30 @@ export class Endpoint {
   private next = 0;
   private id = 0;
 
-  constructor(url: string, requestsPerSecond: number) {
+  private readonly perCall: boolean;
+
+  /** @param perCall Count every call in a batch, as the public nodes do, rather than the batch as one. */
+  constructor(url: string, requestsPerSecond: number, perCall = false) {
     this.url = url;
     this.gapMs = 1000 / requestsPerSecond;
+    this.perCall = perCall;
   }
 
-  private async slot(): Promise<void> {
+  /** How long a request made now would wait for its turn. */
+  get waitMs(): number {
+    return Math.max(0, this.next - Date.now());
+  }
+
+  private async slot(calls: number): Promise<void> {
     const now = Date.now();
     const at = Math.max(now, this.next);
-    this.next = at + this.gapMs;
+    this.next = at + this.gapMs * (this.perCall ? calls : 1);
     if (at > now) await sleep(at - now);
   }
 
   /** Sends one batch. Throws on transport failure or when the node rejects the batch as a whole. */
   async batch(calls: RpcCall[], timeoutMs = 20_000): Promise<RpcResult[]> {
-    await this.slot();
+    await this.slot(calls.length);
     const first = this.id;
     this.id += calls.length;
     const res = await fetch(this.url, {
@@ -71,6 +80,8 @@ export async function fastest(endpoints: Endpoint[], call: RpcCall, timeoutMs = 
   const picks = Array.from({ length: n }, (_, i) => endpoints[(start + i) % endpoints.length]!);
   return Promise.any(
     picks.map(async (ep) => {
+      // An answer that starts this late is about a block that is long gone.
+      if (ep.waitMs > 600) throw new Error(`${host(ep.url)}: too many requests waiting`);
       const [r] = await ep.batch([call], timeoutMs);
       if (r!.error || r!.result === undefined) throw new RpcRefused(r!.error?.message ?? "no result");
       return r!.result;
