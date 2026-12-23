@@ -20,6 +20,7 @@ import type { Outcome } from "../src/shadow.ts";
 const GWEI = 10n ** 9n;
 const BASE = 100n * GWEI;
 const CONTRACT = "0x00000000000000000000000000000000000000C1";
+const TO = "0x00000000000000000000000000000000000000d2";
 const account = privateKeyToAccount(generatePrivateKey());
 
 /** What the pretend chain does. */
@@ -30,6 +31,8 @@ let chain: {
   count: number;
   asked: Map<number, number>;
   slowRoute: number | null;
+  /** How many times estimating a payout fails for lack of time before it works. */
+  tired: number;
 };
 let log: any[];
 let landed: Landed[];
@@ -57,6 +60,8 @@ const answer = (method: string, params: any[]): { result?: unknown; error?: { co
     };
   }
   const data = params[0].data as string;
+  if (data === "0x12345678" && chain.tired-- > 0) throw new Error("too many requests waiting");
+  if (data === "0x12345678") return { result: "0x186a0" };
   if (data.startsWith("0xf5000001")) {
     const id = parseInt(data.slice(10, 12), 16);
     chain.asked.set(id, (chain.asked.get(id) ?? 0) + 1);
@@ -79,7 +84,7 @@ const node = {
 
 let deps: EngineDeps;
 beforeEach(() => {
-  chain = { sent: [], refuse: false, landed: new Map(), count: 0, asked: new Map(), slowRoute: null };
+  chain = { sent: [], refuse: false, landed: new Map(), count: 0, asked: new Map(), slowRoute: null, tired: 0 };
   log = [];
   landed = [];
   const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
@@ -205,4 +210,47 @@ test("never deploys a second contract because a node has lost sight of the first
   const blind = { ...node, batch: async (calls: any[]) => calls.map((c) => (c.method === "eth_getCode" ? { result: "0x" } : answer(c.method, c.params))) };
   await assert.rejects(ensureContract(cfg, [blind], account, () => {}), /not deploying a second one/);
   assert.equal(chain.sent.length, 0);
+});
+
+test("a payout runs beside trades with its own nonce, and says when it was replaced", async () => {
+  const e = await Engine.create(deps);
+  const sent = async (n: number) => {
+    for (let i = 0; chain.sent.length < n; i++) {
+      assert.ok(i < 3000, `never sent: ${e.lastSkip}`);
+      await new Promise((ok) => setTimeout(ok, 1));
+    }
+  };
+  await e.onHead(10, BASE);
+  chain.tired = 1;
+  const paid = e.errand(TO, "0x12345678");
+  await sent(1);
+  assert.equal(chain.sent[0]!.to.toLowerCase(), TO.toLowerCase());
+  assert.ok(await e.onOutcome("aave", loan("f1"), 10, BASE), "a liquidation does not wait for it");
+  assert.deepEqual(chain.sent.map((x) => x.nonce), [0, 1]);
+  assert.equal(await e.errand(TO, "0x12345678"), null, "one at a time");
+  for (const s of chain.sent) chain.landed.set(s.hash, { ok: true, block: 11 });
+  chain.count = 2;
+  await e.onHead(11, BASE);
+  assert.equal((await paid)?.status, "0x1");
+  assert.ok(e.idle);
+  assert.equal(landed.length, 1, "only the liquidation counts as a trade");
+  assert.equal(log.filter((r) => r.type === "payout" && r.won).length, 1);
+
+  await e.onHead(20, BASE); // clear of the liquidation's large fee, which counts towards the 10 MON for a while
+  const lost = e.errand(TO, "0x12345678");
+  await sent(3);
+  await e.onHead(30, BASE);
+  assert.equal(chain.sent[3]!.to.toLowerCase(), account.address.toLowerCase(), "stuck, so it is replaced");
+  chain.landed.set(chain.sent[3]!.hash, { ok: true, block: 31 });
+  chain.count = 3;
+  await e.onHead(31, BASE);
+  assert.equal(await lost, null);
+
+  chain.refuse = true;
+  assert.equal(await e.errand(TO, "0x12345678"), null);
+  assert.ok(e.idle);
+  deps.safety.halt("test");
+  chain.refuse = false;
+  assert.equal(await e.errand(TO, "0x12345678"), null, "a stopped bot sends nothing");
+  assert.equal(chain.sent.length, 4);
 });

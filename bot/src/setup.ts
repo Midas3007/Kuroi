@@ -1,12 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { decodeFunctionResult, encodeFunctionData, getAddress, getContractAddress, keccak256, parseAbi, type Address, type Hex, type PrivateKeyAccount } from "viem";
+import { getAddress, getContractAddress, keccak256, type Address, type Hex, type PrivateKeyAccount } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { ADDR, CHAIN_ID } from "./config.ts";
-import { deployData } from "./contract.ts";
+import type { Log } from "./arbs.ts";
+import { deployData, splitData } from "./contract.ts";
 import { hex, must } from "./market.ts";
 import type { Endpoint } from "./rpc.ts";
-import type { Settings } from "./settings.ts";
+import { payOut } from "./payout.ts";
+import type { Settings, Share } from "./settings.ts";
 
 /** Written so that a crash halfway never leaves a broken file. */
 export function save(path: string, text: string, mode = 0o644): void {
@@ -30,8 +32,22 @@ export function executorAccount(cfg: Pick<Settings, "key" | "dataDir" | "durable
 interface Deployed {
   address: Address;
   owner: Address;
+  /** Where the contract sends all profit. */
+  payee: Address;
   tx: Hex;
 }
+
+interface DeployedSplit {
+  address: Address;
+  shares: Share[];
+  tx: Hex;
+}
+
+const load = <T>(cfg: Settings, name: string): T | null => {
+  const path = join(cfg.dataDir, name);
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as T) : null;
+};
+const store = (cfg: Settings, name: string, value: Deployed | DeployedSplit) => save(join(cfg.dataDir, name), JSON.stringify(value));
 
 const nonceAndBalance = async (nodes: Endpoint[], who: Address) => {
   const [nonce, balance] = await must(nodes, [
@@ -43,7 +59,7 @@ const nonceAndBalance = async (nodes: Endpoint[], who: Address) => {
 
 async function sendAndWait(
   nodes: Endpoint[], account: PrivateKeyAccount, tx: { to?: Address; data?: Hex; value?: bigint; gas: bigint; nonce: number }, chainId: number,
-): Promise<{ status: Hex; transactionHash: Hex }> {
+): Promise<{ status: Hex; transactionHash: Hex; logs: Log[] }> {
   const [price] = await must(nodes, [{ method: "eth_gasPrice", params: [] }]);
   const raw = await account.signTransaction({
     type: "eip1559", chainId, maxPriorityFeePerGas: 2n * 10n ** 9n, maxFeePerGas: (BigInt(price) * 3n) / 2n + 2n * 10n ** 9n, ...tx,
@@ -63,86 +79,110 @@ async function sendAndWait(
   throw new Error(`transaction ${hash} did not land in a minute${error ? `: ${error}` : ""}`);
 }
 
+const mon = (x: bigint) => (Number(x) / 1e18).toFixed(2);
+const sameShares = (a: Share[], b: Share[]) => JSON.stringify(a) === JSON.stringify(b);
+const NEW_SHARES = "the shares are fixed once deployed. To change them set KUROI_MODE=retire, which pays everyone first, then live again";
+
+/** Whether a contract we deployed is there. Throws rather than let a second one be made. */
+async function exists(nodes: Endpoint[], known: { address: Address; tx: Hex }): Promise<boolean> {
+  const [code] = await must(nodes, [{ method: "eth_getCode", params: [known.address, "latest"] }]);
+  if (code !== "0x") return true;
+  // It was there once, so the node is wrong or behind. Deploying again would leave the profit in the first one.
+  if (known.tx !== "0x") throw new Error(`no code at ${known.address}, which was deployed in ${known.tx}; not deploying a second one`);
+  return false;
+}
+
 /**
  * Finds the contract, or deploys it once the executor has enough MON. Returns a message instead of an address while
  * it waits for money. Safe to call again at any time: the address is worked out and saved before anything is sent.
+ * When the profit is shared, the contract that shares it comes first, because the trading contract pays it for good.
  */
 export async function ensureContract(
   cfg: Settings, nodes: Endpoint[], account: PrivateKeyAccount, log: (s: string) => void, chainId = CHAIN_ID,
-): Promise<{ address: Address } | { waiting: string }> {
+): Promise<{ address: Address; split: Address | null } | { waiting: string }> {
   const owner = cfg.owner!;
-  if (owner.toLowerCase() === account.address.toLowerCase()) throw new Error("KUROI_OWNER must not be the bot's own wallet");
-  const path = join(cfg.dataDir, "contract.json");
-  const known = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Deployed) : null;
-  if (known) {
-    if (known.owner.toLowerCase() !== owner.toLowerCase())
-      throw new Error(`the contract belongs to ${known.owner}, but KUROI_OWNER is ${owner}; its owner cannot be changed`);
-    const [code] = await must(nodes, [{ method: "eth_getCode", params: [known.address, "latest"] }]);
-    if (code !== "0x") return { address: known.address };
-    // It was there once, so the node is wrong or behind. Deploying again would leave the profit in the first one.
-    if (known.tx !== "0x") throw new Error(`no code at ${known.address}, which was deployed in ${known.tx}; not deploying a second one`);
-  }
+  const me = account.address.toLowerCase();
+  if (owner.toLowerCase() === me) throw new Error("KUROI_OWNER must not be the bot's own wallet");
+  if (cfg.split?.some((s) => s.wallet.toLowerCase() === me)) throw new Error("KUROI_SPLIT must not name the bot's own wallet");
+  const known = load<Deployed>(cfg, "contract.json");
+  let split = load<DeployedSplit>(cfg, "split.json");
+  if (known && known.owner.toLowerCase() !== owner.toLowerCase())
+    throw new Error(`the contract belongs to ${known.owner}, but KUROI_OWNER is ${owner}; its owner cannot be changed`);
+  if (split ? !cfg.split || !sameShares(split.shares, cfg.split) : known && cfg.split) throw new Error(`KUROI_SPLIT has changed, but ${NEW_SHARES}`);
+  if (known && (await exists(nodes, known))) return { address: known.address, split: split?.address ?? null };
 
   const [chain] = await must(nodes, [{ method: "eth_chainId", params: [] }]);
   if (Number(chain) !== chainId) throw new Error(`wrong chain: ${Number(chain)}`);
+  const splitThere = split !== null && (await exists(nodes, split));
+  const create = cfg.split && !splitThere ? splitData(cfg.split) : null;
+  const gasFor = async (data: Hex) => {
+    const [estimate] = await must(nodes, [
+      { method: "eth_estimateGas", params: [{ from: account.address, data }, "latest", { [account.address]: { balance: hex(10n ** 24n) } }] },
+    ]);
+    return (BigInt(estimate) * 11n) / 10n;
+  };
+  // Any address costs the same to deploy with, and the real one is not known yet.
+  const splitGas = create ? await gasFor(create) : 0n;
+  const gas = await gasFor(deployData(owner, account.address, split?.address ?? owner));
+  const [price] = await must(nodes, [{ method: "eth_gasPrice", params: [] }]);
   const { nonce, balance } = await nonceAndBalance(nodes, account.address);
-  const data = deployData(owner, account.address);
-  const [estimate, price] = await must(nodes, [
-    { method: "eth_estimateGas", params: [{ from: account.address, data }, "latest", { [account.address]: { balance: hex(10n ** 24n) } }] },
-    { method: "eth_gasPrice", params: [] },
-  ]);
-  const gas = (BigInt(estimate) * 11n) / 10n;
-  const need = gas * BigInt(price) * 2n + BigInt(Math.ceil(cfg.limits.minBalanceMon * 1.5)) * 10n ** 18n;
-  const mon = (x: bigint) => (Number(x) / 1e18).toFixed(2);
+  const need = (gas + splitGas) * BigInt(price) * 2n + BigInt(Math.ceil(cfg.limits.minBalanceMon * 1.5)) * 10n ** 18n;
   if (balance < need) return { waiting: `${account.address} holds ${mon(balance)} MON and needs at least ${mon(need)}` };
 
-  const address = getContractAddress({ from: account.address, nonce: BigInt(nonce) });
-  log(`deploying the contract to ${address}, about ${mon(gas * BigInt(price))} MON`);
-  save(path, JSON.stringify({ address, owner, tx: "0x" } satisfies Deployed));
-  const r = await sendAndWait(nodes, account, { data, gas, nonce }, chainId);
-  if (r.status !== "0x1") throw new Error(`deployment ${r.transactionHash} failed`);
-  save(path, JSON.stringify({ address, owner, tx: r.transactionHash } satisfies Deployed));
-  log(`deployed in ${r.transactionHash}`);
-  return { address };
+  const deploy = async (data: Hex, gasLimit: bigint, at: number, what: string, note: (address: Address, tx: Hex) => void): Promise<Address> => {
+    const address = getContractAddress({ from: account.address, nonce: BigInt(at) });
+    log(`deploying the ${what} to ${address}, about ${mon(gasLimit * BigInt(price))} MON`);
+    note(address, "0x");
+    const r = await sendAndWait(nodes, account, { data, gas: gasLimit, nonce: at }, chainId);
+    if (r.status !== "0x1") throw new Error(`deployment ${r.transactionHash} failed`);
+    note(address, r.transactionHash);
+    log(`deployed in ${r.transactionHash}`);
+    return address;
+  };
+  if (create) {
+    const shares = cfg.split!;
+    const all = shares.reduce((t, s) => t + s.parts, 0);
+    for (const s of shares) log(`share: ${s.wallet} gets ${((s.parts / all) * 100).toFixed(2)}%`);
+    await deploy(create, splitGas, nonce, "contract that shares the profit", (address, tx) => store(cfg, "split.json", (split = { address, shares, tx })));
+  }
+  const payee = split?.address ?? owner;
+  const address = await deploy(
+    deployData(owner, account.address, payee), gas, nonce + (create ? 1 : 0), "contract", (at, tx) => store(cfg, "contract.json", { address: at, owner, payee, tx }),
+  );
+  return { address, split: split?.address ?? null };
 }
 
-const abi = parseAbi([
-  "function sweep(address token)",
-  "function withdrawKuru(address token, uint256 amount)",
-  "function balanceOf(address) view returns (uint256)",
-  "function rootAccountIdOf(address) view returns (uint40)",
-  "function getBalance(uint40, address) view returns (uint256)",
-]);
-
-/** Sends every token the contract holds, and then the bot's own MON, to the owner. */
+/** Pays out every token the contract holds, then sends the bot's own MON to the owner. */
 export async function retire(
   cfg: Settings, nodes: Endpoint[], account: PrivateKeyAccount, tokens: readonly Address[], log: (s: string) => void, chainId = CHAIN_ID,
 ): Promise<void> {
-  const path = join(cfg.dataDir, "contract.json");
   const owner = cfg.owner!;
-  if (existsSync(path)) {
-    const known = JSON.parse(readFileSync(path, "utf8")) as Deployed;
+  const known = load<Deployed>(cfg, "contract.json");
+  const split = load<DeployedSplit>(cfg, "split.json");
+  if (known) {
     if (known.owner.toLowerCase() !== owner.toLowerCase()) throw new Error(`the contract belongs to ${known.owner}, not KUROI_OWNER`);
-    const to = getAddress(known.address);
-    const read = async (at: Address, functionName: string, args: unknown[]) => {
-      const data = encodeFunctionData({ abi, functionName, args } as never);
-      const [r] = await must(nodes, [{ method: "eth_call", params: [{ to: at, data }, "latest"] }]);
-      return BigInt(decodeFunctionResult({ abi, functionName, data: r as Hex } as never) as bigint);
-    };
-    const run = async (functionName: string, args: unknown[], what: string) => {
-      const data = encodeFunctionData({ abi, functionName, args } as never);
+    const send = async (to: Address, data: Hex) => {
       const [est] = await must(nodes, [{ method: "eth_estimateGas", params: [{ from: account.address, to, data }] }]);
       const { nonce } = await nonceAndBalance(nodes, account.address);
       const r = await sendAndWait(nodes, account, { to, data, gas: (BigInt(est) * 12n) / 10n, nonce }, chainId);
-      log(`${what}: ${r.status === "0x1" ? "sent to the owner" : "FAILED"} in ${r.transactionHash}`);
+      log(`${r.status === "0x1" ? "sent" : "FAILED"} in ${r.transactionHash}`);
+      return r.status === "0x1" ? r : null;
     };
-    const kuruAccount = await read(ADDR.accountCore, "rootAccountIdOf", [to]);
-    const onKuru = kuruAccount > 0n ? await read(ADDR.accountCore, "getBalance", [Number(kuruAccount), ADDR.usdc]) : 0n;
-    if (onKuru > 0n) await run("withdrawKuru", [ADDR.usdc, onKuru], `${Number(onKuru) / 1e6} USDC on Kuru`);
-    for (const t of tokens) if ((await read(t, "balanceOf", [to])) > 0n) await run("sweep", [t], `token ${t}`);
-    const [native] = await must(nodes, [{ method: "eth_getBalance", params: [to, "latest"] }]);
-    if (BigInt(native) > 0n) await run("sweep", [ADDR.native], "MON in the contract");
+    // One token that cannot leave must not hold up the others.
+    const run = (to: Address, data: Hex) =>
+      send(to, data).catch((e: Error) => {
+        log(e.message.slice(0, 160));
+        return null;
+      });
+    const fine = await payOut({
+      nodes, contract: getAddress(known.address), split: split?.address ?? null, tokens: [ADDR.native, ...tokens.filter((t) => t !== ADDR.native)],
+      minUsd: 0, usd: () => null, run, log,
+    });
+    if (!fine) throw new Error("not everything could be paid out; the bot keeps its MON so that it can try again");
   }
+  // Kept for the record, under names the bot no longer reads. The next start in live mode deploys new contracts.
+  for (const [name, at] of [["contract", known?.address], ["split", split?.address]] as const)
+    if (at) renameSync(join(cfg.dataDir, `${name}.json`), join(cfg.dataDir, `${name}-${at}.json`));
   const { nonce, balance } = await nonceAndBalance(nodes, account.address);
   const [price] = await must(nodes, [{ method: "eth_gasPrice", params: [] }]);
   // More than 21,000 when the owner is a smart wallet.

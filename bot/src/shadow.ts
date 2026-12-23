@@ -7,7 +7,7 @@ import { fastest, type Endpoint } from "./rpc.ts";
 
 const SHADOW: Address = "0x4b55524F490000000000000000000000534841D0";
 // Any owner will do: this copy of the contract only exists inside the call.
-const init = deployData("0x000000000000000000000000000000000000dEaD", SHADOW);
+const init = deployData("0x000000000000000000000000000000000000dEaD", SHADOW, "0x000000000000000000000000000000000000dEaD");
 const COPY = getContractAddress({ from: SHADOW, nonce: 0n });
 /** Largest gas a public node allows in one call, with room to spare. */
 const CALL_GAS = 150_000_000n;

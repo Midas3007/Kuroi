@@ -116,7 +116,7 @@ contract KuroiArbForkTest is ForkBase {
         assertEq(wealth(), before);
     }
 
-    function test_ownerCollectsBothBalances() public {
+    function test_payeeGetsBothBalances() public {
         _capture(131685594, WETH, false);
         uint256 onKuru = kuruUsdc();
         assertGt(onKuru, 0);
@@ -124,7 +124,7 @@ contract KuroiArbForkTest is ForkBase {
         arb.withdrawKuru(USDC, onKuru);
         arb.sweep(USDC);
         vm.stopPrank();
-        assertEq(IERC20(USDC).balanceOf(owner), onKuru);
+        assertEq(IERC20(USDC).balanceOf(payee), onKuru);
         assertEq(wealth(), 0);
     }
 }

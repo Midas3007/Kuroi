@@ -50,11 +50,28 @@ test("pool ids are the hash of their pool keys", () => {
 test("the contract the bot deploys carries the bot's own routes, router and owner", () => {
   const owner = "0x00000000000000000000000000000000000000A1";
   const me = "0x00000000000000000000000000000000000000e1";
-  const { args } = decodeDeployData({ abi: kuroiAbi, bytecode: kuroiInit, data: deployData(owner, me) });
+  const payee = "0x00000000000000000000000000000000000000b2";
+  const { args } = decodeDeployData({ abi: kuroiAbi, bytecode: kuroiInit, data: deployData(owner, me, payee) });
   assert.equal(args[0].owner, owner);
+  assert.equal(args[0].payee.toLowerCase(), payee);
   assert.equal(args[0].executor.toLowerCase(), me);
   assert.deepEqual(args[1].map((r) => r.market), ROUTES.map((r) => r.market));
   assert.deepEqual(args[2], [ADDR.kyberRouter]);
+});
+
+test("reads who shares the profit, and refuses anything odd", () => {
+  const me = "0x754704Bc059F8C67012fEd69BC8A327a5aafb603";
+  const ana = "0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A";
+  const read = (KUROI_SPLIT: string, KUROI_OWNER = me) => loadSettings({ KUROI_SPLIT, KUROI_OWNER }).split;
+  assert.equal(read(""), null);
+  assert.deepEqual(read(`${me}:28, ${ana.toLowerCase()}:24.5,`), [{ wallet: me, parts: 2800 }, { wallet: ana, parts: 2450 }]);
+  assert.throws(() => read(`${me}:28,${ana.replace("3bd", "3Bd")}:24`), /not a valid address/, "a wrong checksum is a typing error");
+  assert.throws(() => read(`${me}:28,${ana.slice(0, -1)}:24`), /not a valid address/);
+  assert.throws(() => read(`${me}:28,${ana}`), /not a share/);
+  for (const bad of ["0", "-5", "24%", "1e3", "1.234"]) assert.throws(() => read(`${me}:28,${ana}:${bad}`), /not a share/, bad);
+  assert.throws(() => read(`${me}:28,${ana}:24,${ana.toLowerCase()}:24`), /same wallet twice/);
+  assert.throws(() => read(`${ana}:24`), /KUROI_OWNER is missing/);
+  assert.throws(() => read(`${me}:28,0x${"0".repeat(40)}:1`), /zero address/);
 });
 
 test("plan calls match the contract's packed layout", () => {

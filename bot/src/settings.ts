@@ -21,6 +21,12 @@ export interface LiveSettings extends Limits {
   key: Hex;
 }
 
+/** One wallet's part of the profit. Only the proportions between the parts matter. */
+export interface Share {
+  wallet: Address;
+  parts: number;
+}
+
 export interface Settings {
   ws: string[];
   http: string[];
@@ -36,8 +42,12 @@ export interface Settings {
   /** watch: look only. live: trade. retire: send everything to the owner and stop. */
   mode: "watch" | "live" | "retire";
   limits: Limits;
-  /** The cold wallet that owns the contract and receives everything. Only its address is ever needed. */
+  /** The cold wallet that owns the contract, and receives the profit when it is not shared. Only its address is ever needed. */
   owner: Address | null;
+  /** Who shares the profit. null: all of it goes to the owner. */
+  split: Share[] | null;
+  /** A token is paid out once a day, when at least this much of it is waiting. */
+  payoutMinUsd: number;
   /** Optional: without it the bot makes its own key and keeps it in the data folder. */
   key: Hex | null;
   /** Any new value here restarts a bot that stopped itself. */
@@ -60,6 +70,27 @@ const positive = (env: Env, name: string, fallback: number, zeroToo = false): nu
   if (!Number.isFinite(n) || n < 0 || (n === 0 && !zeroToo)) throw new Error(`${name} must be a number ${zeroToo ? "of zero or more" : "above zero"}`);
   return n;
 };
+
+const MAX_MEMBERS = 50;
+
+/** Reads `0xabc...:28, 0xdef...:24.5`. A mistake here sends money to the wrong place, so anything odd is refused. */
+export function parseSplit(text: string | undefined, owner: Address | null): Share[] | null {
+  if (!text?.trim()) return null;
+  const shares = text.split(",").map((x) => x.trim()).filter(Boolean).map((item): Share => {
+    const [wallet = "", parts = "", ...rest] = item.split(":").map((x) => x.trim());
+    // For an address with capitals, isAddress also checks its checksum, which catches typing errors.
+    if (rest.length > 0 || !isAddress(wallet)) throw new Error(`KUROI_SPLIT: "${wallet || item}" is not a valid address. Write it as 0xWallet:parts,0xWallet:parts`);
+    if (BigInt(wallet) === 0n) throw new Error("KUROI_SPLIT cannot pay the zero address");
+    if (!/^\d{1,6}(\.\d{1,2})?$/.test(parts) || Number(parts) === 0) throw new Error(`KUROI_SPLIT: "${parts}" is not a share. Use a number above zero with at most two decimals`);
+    return { wallet: getAddress(wallet), parts: Math.round(Number(parts) * 100) };
+  });
+  if (shares.length > MAX_MEMBERS) throw new Error(`KUROI_SPLIT can hold at most ${MAX_MEMBERS} wallets`);
+  if (new Set(shares.map((s) => s.wallet)).size !== shares.length) throw new Error("KUROI_SPLIT names the same wallet twice");
+  if (!owner) throw new Error("KUROI_SPLIT needs KUROI_OWNER");
+  if (!shares.some((s) => s.wallet === getAddress(owner)))
+    throw new Error("KUROI_SPLIT must name every wallet that gets a share, and KUROI_OWNER is missing from it");
+  return shares;
+}
 
 /** Nothing can be sent unless KUROI_MODE is live (or retire) and KUROI_OWNER names the wallet that gets the money. */
 export function loadSettings(env: Env): Settings {
@@ -102,6 +133,8 @@ export function loadSettings(env: Env): Settings {
       minBalanceMon: positive(env, "KUROI_MIN_BALANCE_MON", 10),
     },
     owner: owner ? getAddress(owner) : null,
+    split: parseSplit(env.KUROI_SPLIT, owner as Address | null),
+    payoutMinUsd: positive(env, "KUROI_PAYOUT_MIN_USD", 1),
     key: key as Hex | null,
     resume: env.KUROI_RESUME || null,
     // On Railway everything outside a volume is thrown away at each deploy.

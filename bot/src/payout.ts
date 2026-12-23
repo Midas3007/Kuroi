@@ -1,0 +1,93 @@
+import { decodeEventLog, decodeFunctionResult, encodeFunctionData, parseAbi, type Address, type Hex } from "viem";
+import type { Log } from "./arbs.ts";
+import { ADDR } from "./config.ts";
+import { kuroiAbi, splitAbi } from "./generated/kuroi.ts";
+import { must } from "./market.ts";
+import { TOKENS } from "./plan.ts";
+import type { Endpoint } from "./rpc.ts";
+
+const reads = parseAbi([
+  "function balanceOf(address) view returns (uint256)",
+  "function totalOwed(address) view returns (uint256)",
+  "function rootAccountIdOf(address) view returns (uint40)",
+  "function getBalance(uint40, address) view returns (uint256)",
+]);
+
+const names = new Map<Address, string>(Object.entries(TOKENS).map(([name, t]) => [t, name.toUpperCase()]));
+
+export interface Payout {
+  nodes: Endpoint[];
+  contract: Address;
+  /** The contract that shares the money. null: everything goes straight to the owner. */
+  split: Address | null;
+  /** address(0) is native MON. */
+  tokens: readonly Address[];
+  /** Leave a token for another day when less than this is waiting. 0 sends everything. */
+  minUsd: number;
+  usd: (token: Address, amount: bigint) => number | null;
+  /** Sends one transaction and waits for it. null when it failed. */
+  run: (to: Address, data: Hex) => Promise<{ logs: Log[] } | null>;
+  log: (s: string) => void;
+}
+
+/**
+ * Sends the profit out of the trading contract and, when it is shared, on to every member. Each step can be repeated:
+ * whatever a failure leaves behind, in either contract, is found and sent by the next payout. Returns whether all went well.
+ */
+export async function payOut(p: Payout): Promise<boolean> {
+  const view = (to: Address, functionName: string, args: unknown[]) => ({
+    method: "eth_call", params: [{ to, data: encodeFunctionData({ abi: reads, functionName, args } as never) }, "latest"],
+  });
+  const num = (r: Hex) => BigInt(r === "0x" ? 0 : r);
+  const balance = (token: Address, of: Address) =>
+    token === ADDR.native ? { method: "eth_getBalance", params: [of, "latest"] } : view(token, "balanceOf", [of]);
+
+  const [account] = await must(p.nodes, [view(ADDR.accountCore, "rootAccountIdOf", [p.contract])]);
+  const id = Number(decodeFunctionResult({ abi: reads, functionName: "rootAccountIdOf", data: account }));
+  const n = p.tokens.length;
+  const { contract, split } = p;
+  const found = (await must(p.nodes, [
+    ...p.tokens.map((t) => balance(t, contract)),
+    ...(split ? p.tokens.map((t) => balance(t, split)) : []),
+    ...(split ? p.tokens.map((t) => view(split, "totalOwed", [t])) : []),
+    ...(id > 0 ? [view(ADDR.accountCore, "getBalance", [id, ADDR.usdc])] : []),
+  ])).map(num);
+  const onKuru = id > 0 ? found.at(-1)! : 0n;
+
+  let failed = 0;
+  const step = async (to: Address, data: Hex, what: string) => {
+    const r = await p.run(to, data);
+    if (!r) {
+      failed++;
+      p.log(`payout: ${what} failed, will try again`);
+    }
+    return r;
+  };
+  for (const [i, token] of p.tokens.entries()) {
+    const here = found[i]!;
+    const kuru = token === ADDR.usdc ? onKuru : 0n;
+    const waiting = split ? found[n + i]! - found[2 * n + i]! : 0n;
+    const total = here + kuru + waiting;
+    // Rounding leaves up to one unit per member behind, which is not worth a transaction.
+    if (total <= 50n) continue;
+    if (p.minUsd > 0 && (p.usd(token, total) ?? 0) < p.minUsd) continue;
+    const before = failed;
+    const name = names.get(token) ?? token;
+    if (kuru > 0n) await step(contract, encodeFunctionData({ abi: kuroiAbi, functionName: "withdrawKuru", args: [token, kuru] }), `${name} on Kuru`);
+    if (here > 0n) await step(contract, encodeFunctionData({ abi: kuroiAbi, functionName: "sweep", args: [token] }), name);
+    const usd = p.usd(token, total);
+    const worth = usd === null ? "" : ` ($${usd.toFixed(2)})`;
+    if (!split) {
+      if (failed === before) p.log(`PAID ${name}${worth} to the owner`);
+      continue;
+    }
+    const r = await step(split, encodeFunctionData({ abi: splitAbi, functionName: "pay", args: [token] }), `sharing ${name}`);
+    const events = (r?.logs ?? []).filter((l) => l.address.toLowerCase() === split.toLowerCase())
+      .map((l) => decodeEventLog({ abi: splitAbi, data: l.data as Hex, topics: l.topics as never }));
+    const paid = events.filter((e) => e.eventName === "Paid").length;
+    if (r) p.log(`PAID ${name}${worth} to ${paid} wallets`);
+    for (const e of events)
+      if (e.eventName === "SetAside") p.log(`payout: ${e.args.wallet} could not receive ${name}. Its share waits in ${split}, and that wallet can claim it`);
+  }
+  return failed === 0;
+}

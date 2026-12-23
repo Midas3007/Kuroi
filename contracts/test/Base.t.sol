@@ -26,6 +26,7 @@ abstract contract ForkBase is Test {
 
     address owner = makeAddr("owner");
     address executor = makeAddr("executor");
+    address payee = makeAddr("payee");
     /// @dev Approved as a router. Tests put code here.
     address router = makeAddr("router");
     KuroiArb arb;
@@ -53,7 +54,7 @@ abstract contract ForkBase is Test {
         // As in production, the hot key deploys and the owner only appears as an address.
         vm.prank(executor);
         arb = new KuroiArb(
-            KuroiArb.Config(owner, executor, POOL_MANAGER, ACCOUNT_CORE, USDC, WMON, AAVE, MORPHO), rs, routers
+            KuroiArb.Config(owner, executor, payee, POOL_MANAGER, ACCOUNT_CORE, USDC, WMON, AAVE, MORPHO), rs, routers
         );
     }
 

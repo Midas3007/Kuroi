@@ -98,7 +98,7 @@ inside it. 1inch and 0x need API keys and are not connected.
 
 - **Kuru was redeployed around 15 October 2026.** `placeAndExecuteMarketBuy(..., isMargin, isFillOrKill)` from the build
   spec is gone. Trades now settle from a balance inside Kuru's AccountCore, so the contract deposits, swaps and
-  withdraws. Kuru can limit withdrawals; the owner should collect profit regularly.
+  withdraws. Kuru can limit withdrawals, so the bot takes profit out every day.
 - **No capital is needed.** Uniswap v4 lends the money for free within the transaction.
 - **Gas use cannot be learned from receipts.** Monad charges the gas *limit* and reports that as gas used. The bot
   learns limits by estimating, then simulates the exact transaction with that exact limit.
@@ -148,5 +148,5 @@ Limits worth knowing:
 - It sends roughly 150-200 GB a month in quiet markets, down from 660 GB before that. Expect more on busy days.
 - Aave liquidations of tokens with no pool in the bot's table are skipped. Morpho ones fall back to KyberSwap.
 
-Not built: Telegram status or alerts, automatic profit collection, several wallets. Not done: a testnet run. Kuru's testnet has
+Not built: Telegram status or alerts, several trading wallets. Not done: a testnet run. Kuru's testnet has
 different addresses, and we have not checked for matching v4 pools, Aave or Morpho there.

@@ -73,7 +73,7 @@ before(async () => {
   assert.ok("address" in done);
   contract = done.address;
   const again = await ensureContract(cfg, [node], me, () => assert.fail("must not deploy twice"));
-  assert.deepEqual(again, { address: contract });
+  assert.deepEqual(again, { address: contract, split: null });
   await assert.rejects(ensureContract({ ...cfg, owner: ADDR.usdc }, [node], me, () => {}), /its owner cannot be changed/);
   await rpc("anvil_setBalance", privateKeyToAccount(EXECUTOR).address, hex(parseEther("2000")));
   snapshot = decodeScan(await rpc("eth_call", scanCall(ROUTES), "latest", LENS_OVERRIDE));

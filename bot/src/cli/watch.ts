@@ -4,7 +4,7 @@
 //   pnpm watch --minutes 5            same, then print a summary and stop
 //
 // KUROI_MODE=live trades, once KUROI_OWNER names the wallet that gets the money. See .env.example.
-// KUROI_MODE=retire sends everything to that wallet and stops.
+// KUROI_MODE=retire pays everything out and stops.
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -24,6 +24,7 @@ import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
 import { LoanBook, type BookState, type Loan } from "../loans.ts";
 import { fetchScales, hex, must } from "../market.ts";
 import { TOKENS } from "../plan.ts";
+import { payOut } from "../payout.ts";
 import { Prices } from "../prices.ts";
 import { Endpoint, fastest, host, runAll } from "../rpc.ts";
 import { Safety } from "../safety.ts";
@@ -53,7 +54,15 @@ const SWEEP_LAG = 10;
 
 mkdirSync(cfg.dataDir, { recursive: true });
 if (cfg.mode === "retire") {
-  await retire(cfg, nodes, executorAccount(cfg), [...Object.values(TOKENS).filter((t) => BigInt(t) !== 0n)], log);
+  for (;;) {
+    try {
+      await retire(cfg, nodes, executorAccount(cfg), Object.values(TOKENS), log);
+      break;
+    } catch (e) {
+      log(`${String(e).slice(0, 200)}. Trying again in 10 minutes`);
+      await new Promise((ok) => setTimeout(ok, 600_000));
+    }
+  }
   log("retired. Set KUROI_MODE=watch or remove the service");
   // Stay up, so the host does not restart us in a loop.
   await new Promise((ok) => {
@@ -80,6 +89,7 @@ function keep(path: string, text: string): void {
 
 let engine: Engine | null = null;
 let contract: `0x${string}` | null = null;
+let split: `0x${string}` | null = null;
 let starting = false;
 /** Deploys the contract if there is none yet, then starts trading. Called again each minute until it works. */
 async function goLive(): Promise<void> {
@@ -100,11 +110,40 @@ async function goLive(): Promise<void> {
       },
     });
     contract = c.address;
+    split = c.split;
     desk.shadow = new Shadow(nodes, c.address);
-    log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, daily loss limit $${cfg.limits.dailyLossUsd}`);
+    log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, profit ${c.split ? `shared between ${cfg.split!.length} wallets by ${c.split}` : "to the owner"} once a day, daily loss limit $${cfg.limits.dailyLossUsd}`);
     if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Set KUROI_RESUME to any new value to start again`);
   } finally {
     starting = false;
+  }
+}
+
+const payoutPath = join(cfg.dataDir, "payout.json");
+const utcDay = () => new Date().toISOString().slice(0, 10);
+/** The last day whose profit went out. A new bot starts with today, so its first payout is after midnight UTC. */
+let paidDay: string = existsSync(payoutPath) ? JSON.parse(readFileSync(payoutPath, "utf8")).day : utcDay();
+if (cfg.mode === "live") keep(payoutPath, JSON.stringify({ day: paidDay }));
+let paying = false;
+let payTries = 0;
+/** Once a day, soon after midnight UTC, or as soon as the bot is back if it was down then. Never while a trade is in flight. */
+async function payDay(): Promise<void> {
+  const day = utcDay();
+  if (!engine?.idle || !contract || paying || day === paidDay) return;
+  paying = true;
+  try {
+    const e = engine;
+    const fine = await payOut({
+      nodes, contract, split, tokens: Object.values(TOKENS), minUsd: cfg.payoutMinUsd, usd: (t, x) => prices.usd(t, x),
+      run: (to, data) => e.errand(to, data), log,
+    });
+    // Whatever keeps failing waits for tomorrow, still safe in the contracts.
+    if (!fine && ++payTries < 3) return;
+    payTries = 0;
+    paidDay = day;
+    keep(payoutPath, JSON.stringify({ day }));
+  } finally {
+    paying = false;
   }
 }
 
@@ -392,6 +431,8 @@ const feed = new HeadRace(cfg.ws, (head) => {
       }));
     }
   }
+  // Between two rounds of the work above, when the nodes have time.
+  if (head.number % RERANK === RERANK / 2) background("payout", payDay());
   if (book && head.number % RELIST === 0) background("morpho", book.loadMorpho());
 });
 

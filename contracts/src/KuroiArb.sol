@@ -15,7 +15,9 @@ import {IPoolManager, PoolKey, SwapParams} from "./interfaces/IUniswapV4.sol";
 /// @dev Money is borrowed from the v4 PoolManager at zero fee and repaid inside one `unlock`. If the trade does not
 ///      clear `minProfit`, the whole transaction reverts.
 ///
-///      Two keys. `owner` (cold) picks the routes and routers, takes profits out and can replace or revoke the
+///      Profit can only ever leave to `payee`, fixed at deployment: the owner's wallet, or a KuroiSplit that shares it.
+///
+///      Two keys. `owner` (cold) picks the routes and routers and can replace or revoke the
 ///      executor. `executor` (hot, held by the bot) can only fire trades. A stolen executor key cannot withdraw what
 ///      is held here: every step spends only what the step before it produced, and the first spends borrowed money
 ///      that must be paid back. It could still waste its own gas, or fire trades that hand future profit to someone
@@ -68,6 +70,8 @@ contract KuroiArb {
     uint8 internal constant HOP_SPLIT = 7; // share in bps (2) | length (2) | hops that spend that share
 
     address public immutable owner;
+    /// @notice Where all profit goes. Neither key can change it.
+    address public immutable payee;
     IPoolManager public immutable poolManager;
     IKuruAccountCore public immutable accountCore;
     address public immutable usdc;
@@ -78,6 +82,7 @@ contract KuroiArb {
     struct Config {
         address owner;
         address executor;
+        address payee;
         address poolManager;
         address accountCore;
         address usdc;
@@ -106,7 +111,9 @@ contract KuroiArb {
     /// @dev Routes and routers are set here so that the hot key can deploy while `owner` stays offline.
     constructor(Config memory c, Route[] memory initialRoutes, address[] memory routers) {
         if (c.owner == address(0) || c.owner == c.executor) revert Unauthorized();
+        if (c.payee == address(0) || c.payee == c.executor) revert Unauthorized();
         owner = c.owner;
+        payee = c.payee;
         executor = c.executor;
         poolManager = IPoolManager(c.poolManager);
         accountCore = IKuruAccountCore(c.accountCore);
@@ -489,20 +496,20 @@ contract KuroiArb {
         emit RouteSet(id, address(0), address(0), address(0), 0);
     }
 
-    /// @notice Send this contract's balance of `token` to the owner. address(0) is native MON.
-    /// @dev    Either key may ask, because the money can only go to the owner.
+    /// @notice Send this contract's balance of `token` to the payee. address(0) is native MON.
+    /// @dev    Either key may ask, because the money can only go to the payee.
     function sweep(address token) external eitherKey {
         if (token == address(0)) {
-            (bool sent,) = owner.call{value: address(this).balance}("");
+            (bool sent,) = payee.call{value: address(this).balance}("");
             if (!sent) revert TransferFailed();
         } else {
-            _call(token, abi.encodeCall(IERC20.transfer, (owner, IERC20(token).balanceOf(address(this)))));
+            _call(token, abi.encodeCall(IERC20.transfer, (payee, IERC20(token).balanceOf(address(this)))));
         }
     }
 
-    /// @notice Send part of this contract's Kuru balance to the owner. Kuru's own withdrawal limits apply.
+    /// @notice Send part of this contract's Kuru balance to the payee. Kuru's own withdrawal limits apply.
     function withdrawKuru(address token, uint256 amount) external eitherKey {
-        accountCore.withdraw(accountCore.rootAccountIdOf(address(this)), token, amount, owner);
+        accountCore.withdraw(accountCore.rootAccountIdOf(address(this)), token, amount, payee);
     }
 
     function routes(uint256 id) external view returns (Route memory) {

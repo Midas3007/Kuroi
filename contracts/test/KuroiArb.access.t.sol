@@ -49,6 +49,7 @@ contract MockPoolManager {
 contract KuroiArbAccessTest is Test {
     address owner = makeAddr("owner");
     address executor = makeAddr("executor");
+    address payee = makeAddr("payee");
     address core = makeAddr("accountCore");
     address morpho = makeAddr("morpho");
     MockToken usdc = new MockToken(address(0));
@@ -63,8 +64,12 @@ contract KuroiArbAccessTest is Test {
     }
 
     function _deploy(address o, address e) internal returns (KuroiArb) {
+        return _deployPaying(o, e, payee);
+    }
+
+    function _deployPaying(address o, address e, address p) internal returns (KuroiArb) {
         return new KuroiArb(
-            KuroiArb.Config(o, e, address(pm), core, address(usdc), address(1), address(2), morpho),
+            KuroiArb.Config(o, e, p, address(pm), core, address(usdc), address(1), address(2), morpho),
             new KuroiArb.Route[](0),
             new address[](0)
         );
@@ -136,6 +141,10 @@ contract KuroiArbAccessTest is Test {
         _deploy(owner, owner);
         vm.expectRevert(KuroiArb.Unauthorized.selector);
         _deploy(address(0), executor);
+        vm.expectRevert(KuroiArb.Unauthorized.selector);
+        _deployPaying(owner, executor, address(0));
+        vm.expectRevert(KuroiArb.Unauthorized.selector);
+        _deployPaying(owner, executor, executor);
     }
 
     /// @dev The case that matters: the bot's key has leaked.
@@ -148,10 +157,10 @@ contract KuroiArbAccessTest is Test {
         _expect(executor, abi.encodeCall(KuroiArb.setRouter, (executor, true)), no);
         assertEq(usdc.balanceOf(address(arb)), 1e6);
 
-        // It may ask for a sweep, but that only ever pays the owner.
+        // It may ask for a sweep, but that only ever pays the payee.
         vm.prank(executor);
         arb.sweep(address(usdc));
-        assertEq(usdc.balanceOf(owner), 1e6);
+        assertEq(usdc.balanceOf(payee), 1e6);
         assertEq(usdc.balanceOf(executor), 0);
     }
 
@@ -190,13 +199,14 @@ contract KuroiArbAccessTest is Test {
         arb.setRoute(0, r);
     }
 
-    function test_sweepPaysOnlyTheOwner() public {
+    function test_sweepPaysOnlyThePayee() public {
         usdc.mint(address(arb), 5e6);
         vm.deal(address(arb), 3 ether);
         vm.startPrank(owner);
         arb.sweep(address(usdc));
         arb.sweep(address(0));
-        assertEq(usdc.balanceOf(owner), 5e6);
-        assertEq(owner.balance, 3 ether);
+        assertEq(usdc.balanceOf(payee), 5e6);
+        assertEq(payee.balance, 3 ether);
+        assertEq(usdc.balanceOf(owner), 0);
     }
 }

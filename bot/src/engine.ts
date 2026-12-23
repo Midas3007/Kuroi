@@ -33,10 +33,14 @@ const MAX_TRIES_IN_FLIGHT = 9;
 /** A gap whose test run failed is left alone for this many blocks, doubling up to the second number. */
 const COOL_OFF = [2, 256] as const;
 
+/** How often, and how far apart, busy nodes are asked about something that is not urgent. */
+const ERRAND_ASKS = 10;
+const ERRAND_WAIT_MS = 1000;
+
 const NOT_WORTH_IT = "not worth the gas";
 
 /** Arbitrage runs one at a time and each loan runs one at a time, but they never wait for each other. */
-type Lane = "arb" | "try" | `loan:${string}`;
+type Lane = "arb" | "try" | "payout" | `loan:${string}`;
 
 interface Sent extends Pending {
   lane: Lane;
@@ -50,10 +54,15 @@ interface Sent extends Pending {
   tipWei: bigint;
   /** Block in which we last tried to replace it. */
   cancelledAt: number | null;
+  /** Told what became of it. null when it failed or was replaced. */
+  done?: (r: Receipt | null) => void;
 }
 
 interface Order {
   lane: Lane;
+  /** Default is the trading contract. */
+  to?: Address;
+  done?: (r: Receipt | null) => void;
   route: string;
   rung: number;
   block: number;
@@ -117,6 +126,7 @@ export class Engine {
   private settling = false;
   private balance = 0n;
   private baseFee = 100n * 10n ** 9n;
+  private block = 0;
 
   private constructor(d: EngineDeps, nonce: number) {
     this.d = d;
@@ -300,6 +310,43 @@ export class Engine {
     });
   }
 
+  /**
+   * Sends something that is not a trade, such as a payout, and waits for its receipt. null when it failed. It shares the
+   * nonces and limits of the trades, so it can never collide with one.
+   */
+  async errand(to: Address, data: Hex): Promise<Receipt | null> {
+    const { account, nodes, safety } = this.d;
+    if (!this.free("payout")) return null;
+    this.busy.add("payout");
+    try {
+      let est: unknown;
+      for (let i = 1; est === undefined; i++) {
+        try {
+          est = await fastest(nodes, { method: "eth_estimateGas", params: [{ from: account.address, to, data }] });
+        } catch (e) {
+          // Busy nodes are common, and this is in no hurry. Only an answer that it would fail is final.
+          if (i === ERRAND_ASKS || /revert/i.test((e as Error).message)) throw e;
+          await new Promise((ok) => setTimeout(ok, ERRAND_WAIT_MS));
+        }
+      }
+      const gasLimit = (BigInt(est as Hex) * GAS_MARGIN_PCT) / 100n;
+      const tipWei = 2n * 10n ** 9n;
+      const priceWei = this.baseFee + tipWei;
+      const refused = safety.refuse(this.usd(gasLimit * priceWei), false) ?? this.overBudget(gasLimit * priceWei, this.block);
+      if (refused) return this.skip(this.block, "payout", refused);
+      return await new Promise<Receipt | null>((done, fail) => {
+        this.send({
+          lane: "payout", to, done, route: "payout", rung: 0, block: this.block, data, gasLimit, priceWei, tipWei,
+          maxFeeWei: this.baseFee * 2n + tipWei, note: {},
+        }).catch(fail);
+      });
+    } catch (e) {
+      return this.skip(this.block, "payout", "failed", { reason: (e as Error).message.slice(0, 160) });
+    } finally {
+      this.busy.delete("payout");
+    }
+  }
+
   private usd(wei: bigint): number {
     return (Number(wei) / 1e18) * this.d.prices.monUsd;
   }
@@ -370,6 +417,7 @@ export class Engine {
     const sent: Sent = {
       nonce: this.nonces.peek(), sentBlock: o.block, lane: o.lane, hashes: [], route: o.route, rung: o.rung,
       costWei: o.gasLimit * o.priceWei, first: this.alone(o.block), maxFeeWei: o.maxFeeWei, tipWei: o.tipWei, cancelledAt: null,
+      done: o.done,
     };
     const { nonce } = sent;
     this.nonces.add(sent);
@@ -378,7 +426,7 @@ export class Engine {
       type: "eip1559",
       chainId: this.d.chainId ?? CHAIN_ID,
       nonce,
-      to: this.d.live.contract,
+      to: o.to ?? this.d.live.contract,
       data: o.data,
       gas: o.gasLimit,
       maxPriorityFeePerGas: o.tipWei,
@@ -390,7 +438,7 @@ export class Engine {
       if (!this.nonces.release(nonce)) {
         sent.hashes.push(hash);
         sent.sentBlock = o.block - STUCK_AFTER;
-      }
+      } else o.done?.(null);
       return this.skip(o.block, o.route, "every node refused it", { errors });
     }
     sent.hashes.push(hash);
@@ -421,6 +469,7 @@ export class Engine {
   /** Call on every new block. Books results and unblocks a stuck nonce. */
   async onHead(block: number, baseFeeWei?: bigint): Promise<void> {
     if (baseFeeWei) this.baseFee = baseFeeWei;
+    this.block = block;
     if (this.settling) return;
     this.settling = true;
     try {
@@ -468,6 +517,11 @@ export class Engine {
       .reduce((sum, l) => sum + (this.d.prices.usd(`0x${l.topics[1]!.slice(26)}` as Address, BigInt(l.data)) ?? 0), 0);
     const won = r.status === "0x1" && r.transactionHash === p.hashes[0];
     this.nonces.settle(p.nonce);
+    if (p.lane === "payout") {
+      this.d.safety.record(-feeUsd, won, false);
+      this.d.ledger.write({ type: "payout", hash: r.transactionHash, won, feeUsd, block: Number(r.blockNumber) });
+      return p.done?.(won ? r : null);
+    }
     if (p.lane === "try" && !won) this.d.safety.recordTry(feeUsd);
     else this.d.safety.record(grossUsd - feeUsd, won, p.lane === "arb");
     if (p.lane !== "try") {
