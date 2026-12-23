@@ -79,6 +79,8 @@ export async function ensureContract(
       throw new Error(`the contract belongs to ${known.owner}, but KUROI_OWNER is ${owner}; its owner cannot be changed`);
     const [code] = await must(nodes, [{ method: "eth_getCode", params: [known.address, "latest"] }]);
     if (code !== "0x") return { address: known.address };
+    // It was there once, so the node is wrong or behind. Deploying again would leave the profit in the first one.
+    if (known.tx !== "0x") throw new Error(`no code at ${known.address}, which was deployed in ${known.tx}; not deploying a second one`);
   }
 
   const [chain] = await must(nodes, [{ method: "eth_chainId", params: [] }]);

@@ -36,8 +36,22 @@ missed price blocks (7 minutes) and every missed borrower.
 Then get the go / no-go numbers:
 
 ```bash
-pnpm report data/live/watch-*.jsonl
+pnpm report data/live/watch-*
 ```
+
+## Early tries
+
+Most large liquidations are won in the same block as the price update that allows them, by bots that send their
+transaction before they know it will work. A failed try costs a fraction of a cent. Kuroi does this for Aave loans, but only when
+it expects a try to earn more than it costs:
+
+- **When:** Chainlink's updates on Monad come on a beat, and the bot learns it.
+- **Where to:** the next answer follows the price on exchanges, which the bot reads from Binance's free public feed.
+- **What:** the sale is worked out beforehand, while the loan is still healthy.
+- **How much:** at most `KUROI_DAILY_TRIES_USD` a day ($1), inside the daily loss limit.
+
+While only watching it does all this on paper, and logs every liquidation anyone makes with whether it would have been in
+the race. To replay it on past ones, run `pnpm liquidations --days 30`, `pnpm liqtiming`, then `pnpm backtest`.
 
 ## Nodes
 
@@ -47,7 +61,8 @@ The bot runs on Monad's free public nodes.
 - **Prices and loans are only read when they change.** Every block header says which contracts logged something, so the
   bot reads just the pairs that moved, and loans only after a price feed updates. It reads everything every 33 blocks anyway.
 - **A node that fails twice in a row rests for a minute** and the others take over.
-- **Trades** are sent to every node at once.
+- **Trades** are sent to every node at once. Arbitrage goes one at a time and each loan goes one at a time, but they never
+  wait for each other.
 - **`MONAD_PRIVATE_URL`** is an optional node with your own key, used only for the last check before a trade and for sending
   it. A free plan is enough. If its plan runs out, the public nodes carry on.
 
@@ -66,6 +81,7 @@ All read-only.
 | `pnpm liquidations --days 30` | Aave and Morpho liquidations, and their profit (about 11 minutes) |
 | `pnpm borrowers` | Rebuilds the list of Aave borrowers the bot starts from (hours; resumes if stopped) |
 | `pnpm liqtiming` | How long those liquidations were open before someone took them |
+| `pnpm backtest --top 59` | Whether early tries would have been in the race for them, and at what cost |
 
 ## Tests
 
@@ -109,8 +125,14 @@ owner*. Someone who steals the bot's key can waste its gas money, but cannot tak
 
 - Set `KUROI_MODE=watch`.
 - From the owner wallet, call `setExecutor(address(0))`. The contract refuses every trade, even with a stolen key.
-- It stops itself at the daily loss limit ($2 by default), after 12 losses in a row, or if a transaction gets stuck, and
-  stays stopped until you set `KUROI_RESUME` to a new value.
+- It stops itself at the daily loss limit ($2 by default) or if a transaction gets stuck for good, and stays stopped until you
+  set `KUROI_RESUME` to a new value.
+
+After 12 losing trades in a row arbitrage rests for an hour and then carries on by itself. It also stops trading for as long as it cannot
+save its state, for example because the disk is full.
+
+**The logs** grow by 13-31 MB a day. Finished days are compressed to about a tenth. If the volume still fills up, the oldest
+`watch-` file goes first. `trades-` files are never deleted.
 
 **To collect everything**, set `KUROI_MODE=retire`. The bot sends all profit and its leftover MON to the owner, then stops. Do this
 before deleting the service or its volume.

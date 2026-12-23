@@ -3,6 +3,7 @@ import type { Log } from "./arbs.ts";
 import { bundle, LOAN_LENS, unbundle, type Read } from "./bundle.ts";
 import { ADDR } from "./config.ts";
 import { loanLensAbi } from "./generated/lens.ts";
+import type { Weighed } from "./forecast.ts";
 import { must } from "./market.ts";
 import { exits, type Hop, type Plan, type PlanBody } from "./plan.ts";
 import type { Prices } from "./prices.ts";
@@ -16,7 +17,7 @@ export const MORPHO_BORROW = "0x570954540bed6b1304a87dfe815a5eda4a648f7097a16240
 
 /** Loans this close to the line are checked every block. The rest are looked at every few minutes. */
 const HOT_BELOW = 1.08;
-const MAX_HOT = 120;
+const MAX_HOT = 200;
 /** Smaller loans cannot pay for their gas and are skipped. */
 const MIN_DEBT_USD = 10;
 
@@ -135,12 +136,13 @@ export class LoanBook {
     this.total = open.length;
     this.hot = open
       .filter((l) => l.health < HOT_BELOW)
-      .sort((a, b) => a.health - b.health)
+      // In a crash there are more than we can check, and then the small ones matter least.
+      .sort((a, b) => b.debtUsd - a.debtUsd)
       .slice(0, MAX_HOT);
     const keep = new Set(this.hot.map((l) => l.user.toLowerCase()));
     for (const u of this.holdings.keys()) if (!keep.has(u)) this.holdings.delete(u);
     // Read these now, so that nothing needs looking up in the block where one goes under.
-    await this.loadHoldings(this.hot.filter((l) => l.proto === "aave" && l.health < 1.03).map((l) => l.user));
+    await this.loadHoldings(this.hot.filter((l) => l.proto === "aave" && l.health < 1.05).map((l) => l.user));
   }
 
   /** The reads that show which close loans can be liquidated, to be sent along with the block's other reads. */
@@ -149,7 +151,30 @@ export class LoanBook {
       this.hot.filter((l) => l.proto === "aave").map((l) => l.user),
       this.hot.filter((l) => l.proto === "morpho").map((l) => ({ market: l.market!, user: l.user })),
     );
-    return { reads: c.reads, decode: (r) => c.decode(r).filter((l) => l.health < 1 && l.debtUsd >= MIN_DEBT_USD) };
+    const decode = (r: (Hex | null)[]) => {
+      const now = c.decode(r);
+      const known = new Map(this.hot.map((l) => [loanKey(l), l]));
+      for (const l of now) {
+        const old = known.get(loanKey(l));
+        if (old) [old.health, old.debtUsd] = [l.health, l.debtUsd];
+      }
+      return now.filter((l) => l.health < 1 && l.debtUsd >= MIN_DEBT_USD);
+    };
+    return { reads: c.reads, decode };
+  }
+
+  /** What an Aave borrower holds and owes in USD, or null when we have not read it yet. */
+  weigh(user: Address): Weighed[] | null {
+    const list = this.holdings.get(user.toLowerCase())?.list;
+    if (!list) return null;
+    return list.map((h) => ({
+      asset: h.asset, collateralUsd: this.prices.usd(h.asset, h.collateral) ?? 0, debtUsd: this.prices.usd(h.asset, h.debt) ?? 0,
+    }));
+  }
+
+  /** Someone changed this loan, so what we know of its holdings is out of date. */
+  forget(user: string): void {
+    this.holdings.delete(user.toLowerCase());
   }
 
   private checks(users: Address[], positions: { market: MorphoMarket; user: Address }[]): Checks {
@@ -257,11 +282,12 @@ export async function bestTake(
   block: number,
   usd: (o: Outcome) => number,
   tag: number | "latest" = "latest",
+  pretend: object = {},
 ): Promise<Outcome | null> {
   const best = (xs: Outcome[]) => xs.filter((o) => o.ok).sort((a, b) => usd(b) - usd(a));
   const per = Math.max(2, Math.floor(MAX_PLANS / takes.length));
   const plans = takes.flatMap((t) => exits(t.collateral, t.token, per).map((h) => planOf(t, h)));
-  const first = best(await shadow.run(plans.slice(0, MAX_PLANS), block, tag));
+  const first = best(await shadow.run(plans.slice(0, MAX_PLANS), block, tag, pretend));
   if (first.length === 0) return null;
   // Large sales lose most of the bonus to their own price impact. See whether two pools beat one.
   if (usd(first[0]!) < 5) return first[0]!;
@@ -276,5 +302,5 @@ export async function bestTake(
           for (const bps of [3000, 5000]) splits.push(planOf(t, [{ type: "split", to: t.collateral, bps, hops: a }, ...b]));
   }
   if (splits.length === 0) return first[0]!;
-  return best([first[0]!, ...(await shadow.run(splits.slice(0, MAX_PLANS), block, tag).catch(() => []))])[0]!;
+  return best([first[0]!, ...(await shadow.run(splits.slice(0, MAX_PLANS), block, tag, pretend).catch(() => []))])[0]!;
 }

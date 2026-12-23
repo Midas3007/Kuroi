@@ -25,11 +25,15 @@ export class Nonces<T extends Pending> {
     this.next++;
   }
 
-  /** Every node refused the transaction, so its nonce is free again. Only safe for the newest one. */
-  release(nonce: number): void {
-    if (nonce !== this.next - 1) throw new Error(`cannot release nonce ${nonce}, a later one is in use`);
+  /**
+   * Every node refused the transaction, so its nonce is free again. False when a later one is already in use: then the
+   * hole has to be filled, or everything behind it waits for ever.
+   */
+  release(nonce: number): boolean {
+    if (nonce !== this.next - 1) return false;
     this.pending.delete(nonce);
     this.next = nonce;
+    return true;
   }
 
   settle(nonce: number): void {

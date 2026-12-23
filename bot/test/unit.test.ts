@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gunzipSync } from "node:zlib";
 import { decodeDeployData, encodeAbiParameters, keccak256 } from "viem";
 import { chooseBid, LADDER, LIQUIDATION_LADDER, WinRates } from "../src/bid.ts";
 import { ADDR, ROUTES } from "../src/config.ts";
@@ -14,6 +15,7 @@ import { bundle, GAP_LENS, LOAN_LENS } from "../src/bundle.ts";
 import { Changes, PRICE_UPDATE } from "../src/changes.ts";
 import { HeadRace, type Head } from "../src/feed.ts";
 import { kuroiAbi, kuroiInit } from "../src/generated/kuroi.ts";
+import { Ledger } from "../src/ledger.ts";
 import { Nonces } from "../src/nonce.ts";
 import { encodePlan, exits, TOKENS } from "../src/plan.ts";
 import { episodes } from "../src/report.ts";
@@ -143,8 +145,8 @@ test("nonces are counted locally and only the newest can be released", () => {
   n.add({ nonce: 7, sentBlock: 1 });
   n.add({ nonce: 8, sentBlock: 1 });
   assert.throws(() => n.add({ nonce: 8, sentBlock: 1 }));
-  assert.throws(() => n.release(7));
-  n.release(8);
+  assert.equal(n.release(7), false);
+  assert.equal(n.release(8), true);
   assert.equal(n.peek(), 8);
   n.settle(7);
   assert.equal(n.pending.size, 0);
@@ -152,7 +154,7 @@ test("nonces are counted locally and only the newest can be released", () => {
 
 test("stops itself at the daily loss limit and stays stopped after a restart", () => {
   const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
-  const make = () => new Safety({ dailyLossUsd: 1, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
+  const make = () => new Safety({ dailyLossUsd: 1, dailyTriesUsd: 0.5, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
   const s = make();
   assert.equal(s.refuse(0.5), null);
   assert.match(s.refuse(1.01)!, /daily loss/);
@@ -163,9 +165,9 @@ test("stops itself at the daily loss limit and stays stopped after a restart", (
   assert.equal(make().refuse(0.0001), "daily loss limit reached");
 });
 
-test("stops after too many losses in a row, and on the stop file", () => {
+test("arbitrage rests after too many losses in a row while loans carry on, and the stop file stops both", () => {
   const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
-  const s = new Safety({ dailyLossUsd: 100, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
+  const s = new Safety({ dailyLossUsd: 100, dailyTriesUsd: 0.5, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
   s.record(-0.01, false);
   s.record(-0.01, false);
   s.record(0.5, true);
@@ -174,13 +176,60 @@ test("stops after too many losses in a row, and on the stop file", () => {
   assert.equal(s.refuse(0.01), null);
   writeFileSync(join(dir, "STOP"), "");
   assert.equal(s.refuse(0.01), "stop file present");
+  unlinkSync(join(dir, "STOP"));
   s.record(-0.01, false);
-  assert.match(s.refuse(0.01)!, /3 losing/);
+  assert.match(s.refuse(0.01)!, /3 losing.*resting/);
+  assert.equal(s.refuse(0.01, false), null, "loans");
+  assert.equal(s.refuse(0.01, true, Date.now() + 3601_000), null, "an hour later");
+});
+
+test("tries have a budget of their own inside the daily loss limit, and never cause a rest or a stop", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
+  const make = () => new Safety({ dailyLossUsd: 1, dailyTriesUsd: 0.5, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
+  const s = make();
+  for (let i = 0; i < 49; i++) s.recordTry(0.01);
+  assert.equal(s.refuseTry(0.005), null);
+  assert.match(s.refuseTry(0.02)!, /budget for tries/);
+  assert.match(make().refuseTry(0.02)!, /budget for tries/, "after a restart too");
+  assert.equal(s.refuse(0.5), null);
+  assert.match(s.refuse(0.52)!, /daily loss/, "what tries cost counts towards the day's limit");
+  s.record(4, true);
+  assert.equal(s.refuseTry(0.5), null, "a win pays for more of them");
+  assert.match(s.refuseTry(1.6)!, /budget for tries/);
+  s.record(-4.505, false);
+  assert.match(s.refuseTry(0.01)!, /daily loss/);
+  assert.equal(s.snapshot.halted, null);
+});
+
+test("does not trade while it cannot save its losses, and carries on once it can", () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "kuroi-")), "state");
+  const s = new Safety({ dailyLossUsd: 5, dailyTriesUsd: 1, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
+  rmdirSync(dir);
+  s.record(-1, false);
+  assert.match(s.refuse(0)!, /cannot save/);
+  assert.match(s.refuseTry(0)!, /cannot save/);
+  mkdirSync(dir);
+  assert.equal(s.refuse(0), null);
+  assert.equal(JSON.parse(readFileSync(join(dir, "s.json"), "utf8")).netUsd, -1);
+});
+
+test("a log that cannot be written never throws, and finished days are compressed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
+  writeFileSync(join(dir, "watch-2026-01-02.jsonl"), '{"b":1}\n');
+  writeFileSync(join(dir, "trades-2026-01-02.jsonl"), '{"b":2}\n');
+  new Ledger(dir, "watch", true).write({ n: 5n });
+  for (let i = 0; i < 100 && existsSync(join(dir, "watch-2026-01-02.jsonl")); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(gunzipSync(readFileSync(join(dir, "watch-2026-01-02.jsonl.gz"))).toString(), '{"b":1}\n');
+  assert.ok(existsSync(join(dir, "trades-2026-01-02.jsonl")), "someone else's log is left alone");
+  const gone = join(dir, "gone");
+  const l = new Ledger(gone, "watch");
+  rmdirSync(gone);
+  l.write({ a: 1 });
 });
 
 test("a stopped bot resumes once per new token, not on every restart", () => {
   const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
-  const open = () => new Safety({ dailyLossUsd: 5, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
+  const open = () => new Safety({ dailyLossUsd: 5, dailyTriesUsd: 0.5, maxFailsInARow: 3 }, join(dir, "s.json"), join(dir, "STOP"));
   open().halt("test");
   assert.equal(open().resume("a"), true);
   assert.equal(open().refuse(0), null);

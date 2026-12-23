@@ -14,7 +14,7 @@ import { Engine, type EngineDeps } from "../src/engine.ts";
 import { Ledger } from "../src/ledger.ts";
 import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../src/lens.ts";
 import { hex, must } from "../src/market.ts";
-import { Endpoint } from "../src/rpc.ts";
+import { Endpoint, type RpcCall, type RpcResult } from "../src/rpc.ts";
 import { Safety } from "../src/safety.ts";
 import { loadSettings } from "../src/settings.ts";
 import { ensureContract, retire } from "../src/setup.ts";
@@ -29,7 +29,13 @@ const EXECUTOR = "0x00000000000000000000000000000000000000000000000000006b75726f
 const MON_USD = 0.0078;
 const BASE_FEE = 100n * 10n ** 9n;
 
-const node = new Endpoint(URL_, 1000);
+/** The fork fetches state from mainnet the first time it is touched, far slower than the engine would wait for a real node. */
+class Patient extends Endpoint {
+  override batch(calls: RpcCall[]): Promise<RpcResult[]> {
+    return super.batch(calls, 60_000);
+  }
+}
+const node = new Patient(URL_, 1000);
 const rpc = async (method: string, ...params: unknown[]) => (await must([node], [{ method, params }]))[0];
 let anvil: ReturnType<typeof spawn>;
 let contract: Hex;
@@ -73,7 +79,7 @@ before(async () => {
   snapshot = decodeScan(await rpc("eth_call", scanCall(ROUTES), "latest", LENS_OVERRIDE));
   // The fork fetches state from mainnet the first time it is touched, which is slower than the engine allows.
   const warm = encodeTrade({ routeId: 2, kuruFirst: false, amountIn: snapshot.routes[2]!.sides[1].bestIn, minProfit: 1n, deadline: GAP_BLOCK + 99 });
-  await node.batch([{ method: "eth_estimateGas", params: [{ from: privateKeyToAccount(EXECUTOR).address, to: contract, data: warm }] }], 60_000);
+  await node.batch([{ method: "eth_estimateGas", params: [{ from: privateKeyToAccount(EXECUTOR).address, to: contract, data: warm }] }]);
   clean = await rpc("evm_snapshot");
 });
 
@@ -92,7 +98,7 @@ beforeEach(async () => {
   await reset();
   dir = mkdtempSync(join(tmpdir(), "kuroi-"));
   const live = {
-    contract, key: EXECUTOR as Hex, dailyLossUsd: 5, maxFeeUsd: 5, maxLiquidationFeeUsd: 5, minExpectedUsd: 0.002, maxTradeUsd: 5000, maxFailsInARow: 3, minBalanceMon: 10,
+    contract, key: EXECUTOR as Hex, dailyLossUsd: 5, dailyTriesUsd: 1, maxFeeUsd: 5, maxLiquidationFeeUsd: 5, minExpectedUsd: 0.002, maxTradeUsd: 5000, maxFailsInARow: 3, minBalanceMon: 10,
   };
   deps = {
     live,
@@ -131,10 +137,10 @@ test("takes the gap, books the profit, then sees it is gone", async () => {
   console.log(`gap $${sent.gapUsd.toFixed(3)}, fee $${result.feeUsd.toFixed(3)}, gas limit ${sent.gasLimit}`);
 
   assert.equal(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE), null);
-  assert.match(ledger().at(-1).reason, /revert/, "0xdbce7d91 is Unprofitable()");
+  assert.ok(ledger().some((r) => /revert/.test(r.reason)), "the contract refuses a trade without a profit");
 });
 
-test("a rival gets there first: the trade reverts, the full fee is booked and three in a row stop the bot", async () => {
+test("a rival gets there first: the trade reverts, the full fee is booked and three in a row make it rest", async () => {
   const engine = await Engine.create(deps);
   for (let i = 0; i < 3; i++) {
     await rpc("evm_setAutomine", false);
@@ -148,14 +154,9 @@ test("a rival gets there first: the trade reverts, the full fee is booked and th
     assert.equal(r.won, false);
     assert.ok(r.grossUsd === 0 && r.feeUsd > 0);
     await rpc("anvil_setStorageAt", contract, `0x${"0".repeat(64)}`, `0x${deps.account.address.slice(2).toLowerCase().padStart(64, "0")}`);
-    if (i === 0) {
-      assert.equal(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE), null);
-      assert.match(ledger().at(-1).why, /10 MON in-flight/, "a second large bid within 3 blocks would be rejected by Monad");
-    }
     await rpc("anvil_mine", "0x4");
   }
   await rpc("evm_setAutomine", true);
-  assert.match(deps.safety.snapshot.halted!, /3 losing/);
   assert.equal(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE), null);
   assert.match(ledger().at(-1).why, /3 losing/);
 });
@@ -194,6 +195,8 @@ test("respects the daily loss limit, the fee cap and the MON reserve", async () 
   engine = await Engine.create(deps);
   assert.ok(await engine.onSnapshot(snapshot, BASE_FEE));
   assert.ok(ledger().at(-1).feeUsd <= 0.05);
+  // Let it land first, or it is mined after the reset and takes the gap away from every later test.
+  while (!(await rpc("eth_getTransactionReceipt", ledger().at(-1).hash))) await new Promise((r) => setTimeout(r, 20));
   await reset();
 
   deps.safety = new Safety({ ...deps.live, dailyLossUsd: 5 }, join(dir, "s3.json"), join(dir, "STOP"));

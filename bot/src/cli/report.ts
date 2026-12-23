@@ -1,9 +1,10 @@
 // The go / no-go numbers. Reads what `pnpm watch` or `pnpm replay` recorded.
 //
-//   pnpm report data/live/watch-*.jsonl
+//   pnpm report data/live/watch-*
 //   pnpm report data/replay.jsonl
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
+import { createGunzip } from "node:zlib";
 import { parseArgs } from "node:util";
 import { ROUTES } from "../config.ts";
 import { episodes, type BlockRow } from "../report.ts";
@@ -19,7 +20,7 @@ const rows = new Map<number, BlockRow>();
 const arbs = new Map<string, { gross: number; fee: number }>();
 let missed = 0;
 for (const f of files) {
-  for await (const line of createInterface({ input: createReadStream(f) })) {
+  for await (const line of createInterface({ input: f.endsWith(".gz") ? createReadStream(f).pipe(createGunzip()) : createReadStream(f) })) {
     let r;
     try {
       r = JSON.parse(line);

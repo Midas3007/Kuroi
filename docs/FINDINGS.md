@@ -47,13 +47,43 @@ The race is about speed, not tips. Of the 73 Aave liquidations worth $20 or more
 | Later than that | 1 | $245 |
 
 All 59 same-block ones landed after a Chainlink price update in that block, 42 of them within three places of it and
-27 at the update's own gas price. That pattern suggests the winners saw the update before it was in a block. Ordinary
-Monad nodes do not show pending transactions, so they probably have a private source. That is an inference, not
-something we saw directly.
+27 at the update's own gas price.
 
-- **Without such a source** we can compete only for the "one block later" group: about $100 a day in total, shared with
-  whoever wins it now.
-- **With one**, the $9,884 group opens up too. Whether anyone sells that access is the question to answer first.
+**How the winners do it: they keep trying.** An earlier version of this page guessed they had a private view of pending
+transactions. The chain shows something simpler. In all 14 of the largest same-block wins, the winning contract had failed tries in
+the 16 blocks before. For ten of them we counted every try in the last minute: 15 to 715 each, about $9 in all, for $6,687 of bonus. A
+failed try costs about a fifth of a cent. None of the 59 paid more than the price update did, because that would have put
+them in front of it.
+
+**Waiting until a loan is unsafe is mostly too late.** The bot needs about half a second from seeing an unsafe loan to a checked
+transaction, which is one to three blocks. So the "one block later" group, about $100 a day in total, is an upper limit that we
+would share with faster bots, not an estimate of income.
+
+**So Kuroi now tries early too, but only when the odds are good.** Two things make that possible:
+
+- Updates come on a beat: about every 33 blocks (10 s) for ETH and BTC and every 100 (30 s) for MON, with skipped beats when little
+  has changed and extra ones when the price runs.
+- The next answer can be seen coming on exchanges. Prices on Monad are no use for this. In a crash Kuru's MON book empties
+  and Uniswap falls 1% behind, just when it matters.
+
+We replayed the minutes before each of the 59 through the same code, showing it only what was known at the time (`pnpm backtest`):
+
+| Daily budget for tries | In the race for | Of $9,884 bonus | Cost of the tries |
+| - | - | - | - |
+| $1 (default) | 15 of 59 | $2,818 | $6.61 |
+| $2 | 21 of 59 | $3,783 | $8.90 |
+| $5 | 26 of 59 | $4,906 | $14.90 |
+
+Read these with care:
+
+- "In the race" is not "won". It means a try of ours should have landed in the right block. About ten rivals try for each big one, so
+  the bot assumes it wins one in ten until its own results say otherwise.
+- The cost covers only the 2.5 minutes before liquidations that did happen. Tries for loans that recover cost extra.
+- The one setting we tuned (how picky to be) was tuned on these same 59.
+- They fell on 10 of 29 days, and 86% of the money on two of them. Most days will bring nothing.
+
+Watch mode makes the tries on paper and logs who took each loan, which shows what they really cost and how often we would have been
+in the race. How often we would win can only be learned with real tries.
 
 ## 3. Signed quotes look thin so far
 
@@ -72,11 +102,16 @@ inside it. 1inch and 0x need API keys and are not connected.
 - **No capital is needed.** Uniswap v4 lends the money for free within the transaction.
 - **Gas use cannot be learned from receipts.** Monad charges the gas *limit* and reports that as gas used. The bot
   learns limits by estimating, then simulates the exact transaction with that exact limit.
-- **An account can spend at most 10 MON on gas within three blocks** after its first transaction. The bot tracks this.
+- **An account can spend at most 10 MON on gas within three blocks**, not counting its first transaction. The bot tracks this,
+  and cuts a liquidation's bid to what is left rather than skip it.
 - **Any profit beats a revert.** A failed trade costs as much as a won one, so the contract's minimum is one unit
   of USDC and the bot decides beforehand whether a try is worth it.
 - **Seven pairs overlap**, not just MON: WETH, cbBTC, MON, NVDAx, TSLAx, SPYx and ANTx. The stock tokens need wrapping
   for v4, which the contract handles.
+
+- **Written in TypeScript.** One planning document preferred Rust or TypeScript and the other wanted to decide after a
+  watch run. We measured it: the bot's own work takes 0.65 ms per block (1.64 ms at worst in a hundred), while one question to a node takes
+  about 81 ms. Rust would save about half a millisecond out of 480.
 
 ## 5. The two reference repositories
 
@@ -101,8 +136,10 @@ contract and one bot. Tested against real Monad state on local forks:
 
 Limits worth knowing:
 
-- Without a source of pending transactions the bot reaches only liquidations still open one block later: about $100
-  a day in total last month, shared with the bots that win it now.
+- Early tries cover Aave only. On Morpho the bot still waits until a loan is unsafe.
+- Some Morpho price feeds announce a change in ways the bot does not recognise, so it also reads all close loans every 11
+  blocks (3 s).
+- In a crash the bot watches the 200 largest loans near their line and leaves the rest.
 - Some collateral cannot be sold on Monad at all. The bot sees those loans, values them at $0 and leaves them.
 - The free nodes allow about 12 calls a second each. The bot stays well under that and reads a block's changes in about
   110 ms. A paid node would mostly buy reliability.
@@ -111,5 +148,5 @@ Limits worth knowing:
 - It sends roughly 150-200 GB a month in quiet markets, down from 660 GB before that. Expect more on busy days.
 - Aave liquidations of tokens with no pool in the bot's table are skipped. Morpho ones fall back to KyberSwap.
 
-Not built: Telegram status, several transactions at once, several wallets. Not done: a testnet run. Kuru's testnet has
+Not built: Telegram status or alerts, automatic profit collection, several wallets. Not done: a testnet run. Kuru's testnet has
 different addresses, and we have not checked for matching v4 pools, Aave or Morpho there.

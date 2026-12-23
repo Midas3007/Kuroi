@@ -14,6 +14,8 @@ import { bundle, unbundle } from "../bundle.ts";
 import { Changes } from "../changes.ts";
 import { ROUTES } from "../config.ts";
 import { Engine } from "../engine.ts";
+import { Exchange } from "../exchange.ts";
+import { FEEDS } from "../forecast.ts";
 import { HeadRace, type Head } from "../feed.ts";
 import { LiquidationHunter, RfqHunter, type Desk } from "../hunters.ts";
 import { Kyber } from "../kyber.ts";
@@ -28,6 +30,7 @@ import { Safety } from "../safety.ts";
 import { loadSettings } from "../settings.ts";
 import { ensureContract, executorAccount, retire, save } from "../setup.ts";
 import { Shadow } from "../shadow.ts";
+import { Forecaster, type TriesState } from "../tries.ts";
 
 const { values } = parseArgs({ options: { minutes: { type: "string" } } });
 const cfg = loadSettings(process.env);
@@ -39,7 +42,7 @@ const historyNodes = cfg.history.map((u) => new Endpoint(u, 4, true));
 const eventNodes = cfg.events.map((u) => new Endpoint(u, 2, true));
 const privateNode = cfg.privateNode ? new Endpoint(cfg.privateNode, 20) : null;
 const sendNodes = [...(privateNode ? [privateNode] : []), ...cfg.send.map((u) => new Endpoint(u, 20))];
-const ledger = new Ledger(cfg.dataDir, "watch");
+const ledger = new Ledger(cfg.dataDir, "watch", true);
 const log = (s: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${s}`);
 
 /** Longest outage to fill in. Older blocks are recorded as missed. */
@@ -64,7 +67,19 @@ const scales = await fetchScales(slow);
 const prices = new Prices(slow);
 await prices.start();
 
+const ratesPath = join(cfg.dataDir, "winrates.json");
+const rates = new WinRates(existsSync(ratesPath) ? JSON.parse(readFileSync(ratesPath, "utf8")) : {});
+/** For files the bot can do without. A full disk must not stop it. */
+function keep(path: string, text: string): void {
+  try {
+    save(path, text);
+  } catch (e) {
+    ledger.write({ type: "error", where: "save", message: String(e).slice(0, 200) });
+  }
+}
+
 let engine: Engine | null = null;
+let contract: `0x${string}` | null = null;
 let starting = false;
 /** Deploys the contract if there is none yet, then starts trading. Called again each minute until it works. */
 async function goLive(): Promise<void> {
@@ -74,15 +89,17 @@ async function goLive(): Promise<void> {
     const account = executorAccount(cfg);
     const c = await ensureContract(cfg, nodes, account, log);
     if ("waiting" in c) return log(`WAITING FOR MONEY: ${c.waiting}. Watching meanwhile`);
-    const ratesPath = join(cfg.dataDir, "winrates.json");
-    const rates = new WinRates(existsSync(ratesPath) ? JSON.parse(readFileSync(ratesPath, "utf8")) : {});
     const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
     if (cfg.resume && safety.resume(cfg.resume)) log("resumed by KUROI_RESUME");
     engine = await Engine.create({
       live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, sendNodes, privateNode, prices, safety, rates,
       ledger: new Ledger(cfg.dataDir, "trades"),
-      saveRates: (r) => save(ratesPath, JSON.stringify(r)),
+      saveRates: (r) => keep(ratesPath, JSON.stringify(r)),
+      onLanded: (r) => {
+        if (r.lane === "try") forecaster?.onLanded(r.blocksWaited);
+      },
     });
+    contract = c.address;
     desk.shadow = new Shadow(nodes, c.address);
     log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, daily loss limit $${cfg.limits.dailyLossUsd}`);
     if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Set KUROI_RESUME to any new value to start again`);
@@ -93,21 +110,41 @@ async function goLive(): Promise<void> {
 
 let newest = 0;
 let baseFee = 0n;
+const paper = { day: "", usd: 0 };
 const desk: Desk = {
   nodes, historyNodes, eventNodes, prices, ledger, log,
   shadow: new Shadow(nodes, null),
   kyber: new Kyber(),
   head: () => newest,
-  fire: async (kind, o) => (engine ? engine.onOutcome(kind, o, newest, baseFee) : null),
+  fire: async (kind, o, prepared) => (engine ? engine.onOutcome(kind, o, newest, baseFee, prepared) : null),
+  blind: async (o, priceWei) => {
+    if (engine) return (await engine.onForecast(o, newest, priceWei)) ?? "refused";
+    // Only watching. The same budget applies, or the log would promise more than the bot could do.
+    const usd = (Number(o.gas * priceWei) / 1e18) * prices.monUsd;
+    const day = new Date().toISOString().slice(0, 10);
+    if (paper.day !== day) Object.assign(paper, { day, usd: 0 });
+    if (paper.usd + usd > cfg.limits.dailyTriesUsd) return "refused";
+    paper.usd += usd;
+    return null;
+  },
+  prepared: (l) => forecaster?.planFor(l) ?? null,
 };
 
 const loansPath = join(cfg.dataDir, "loans.json");
 let hunter: LiquidationHunter | null = null;
 let book: LoanBook | null = null;
+const triesPath = join(cfg.dataDir, "tries.json");
+let forecaster: Forecaster | null = null;
+const exchange = new Exchange(FEEDS.map((f) => f.symbol));
 if (cfg.strategies.has("liquidations")) {
   const read = (p: string | URL): BookState => JSON.parse(readFileSync(p, "utf8"));
   book = new LoanBook(nodes, slow, prices, read(existsSync(loansPath) ? loansPath : new URL("../../seed/aave-borrowers.json", import.meta.url)));
   hunter = new LiquidationHunter(desk, book);
+  if (cfg.limits.dailyTriesUsd > 0) {
+    const saved: TriesState | undefined = existsSync(triesPath) ? JSON.parse(readFileSync(triesPath, "utf8")) : undefined;
+    forecaster = new Forecaster(desk, book, rates, saved);
+    exchange.start();
+  }
 }
 const rfq = cfg.strategies.has("rfq") ? new RfqHunter(desk, cfg.limits.maxTradeUsd) : null;
 
@@ -182,6 +219,7 @@ const changes = new Changes();
 /** The newest reading of each route, and its block. A route that has not moved since is still right. */
 const latest: { block: number; route: Snapshot["routes"][number] }[] = [];
 let under: { block: number; loans: Loan[] } = { block: 0, loans: [] };
+let pricesAt = 0;
 
 /** Reads what changed in this block, then acts on the newest state of everything. */
 async function scanHead(head: Head): Promise<void> {
@@ -208,7 +246,8 @@ async function scanHead(head: Head): Promise<void> {
 /** Returns how long after the block the answer came, or null if no node had one in time. */
 async function readChanges(head: Head, due: number[], loans: ReturnType<LoanBook["hotChecks"]> | undefined): Promise<number | null> {
   const scan = due.length > 0 ? [scanCall(due.map((i) => ROUTES[i]!), scanOptions)] : [];
-  const req = bundle([...scan, ...(loans?.reads ?? [])], hex(head.number));
+  const withPrices = forecaster !== null && loans !== undefined;
+  const req = bundle([...scan, ...(withPrices ? [prices.request()] : []), ...(loans?.reads ?? [])], hex(head.number));
   // The node we ask can be a moment behind the one that announced the block.
   for (let i = 0; i < 6; i++) {
     const r = await fastest(nodes, req, { hedgeMs: engine ? 0 : WATCH_HEDGE_MS }).catch(() => null);
@@ -223,6 +262,14 @@ async function readChanges(head: Head, due: number[], loans: ReturnType<LoanBook
         });
       }
       changes.done(head.number, due, false);
+      if (withPrices) {
+        const data = res.shift();
+        if (data && head.number >= pricesAt) {
+          pricesAt = head.number;
+          prices.accept(data);
+          forecaster!.onPrices(head.number);
+        }
+      }
       if (loans && loans.reads.length > 0) {
         try {
           const found = loans.decode(res);
@@ -317,15 +364,21 @@ const feed = new HeadRace(cfg.ws, (head) => {
   if (last > 0 && head.number > last + 1) background("catch-up", catchUp(last + 1, head.number - 1));
   last = head.number;
   changes.onHead(head);
+  if (forecaster) {
+    // Before anything is read: a try has to leave now to be in the next block.
+    background("tries", forecaster.onHead(head, (s) => exchange.price(s)));
+    background("taken", forecaster.onTaken(head, contract));
+  }
   background("scan", scanHead(head));
-  if (engine) background("settle", engine.onHead(head.number));
+  if (engine) background("settle", engine.onHead(head.number, head.baseFee));
   if (!started) {
     started = true;
     background("loans", startLoans(head.number));
     if (rfq) background("rfq", rfq.run());
   }
   if (head.number % SWEEP === 0) {
-    save(statePath, String(last));
+    keep(statePath, String(last));
+    if (forecaster) keep(triesPath, JSON.stringify(forecaster));
     background("sweep", sweep(head.number - SWEEP_LAG));
     background("price", prices.refresh());
   }
@@ -335,7 +388,7 @@ const feed = new HeadRace(cfg.ws, (head) => {
       const b = book;
       background("loans", hunter.catchUp(head.number - SWEEP_LAG).then(() => hunter!.refresh(head.number)).then(() => {
         changes.touchLoans();
-        save(loansPath, JSON.stringify(b));
+        keep(loansPath, JSON.stringify(b));
       }));
     }
   }
@@ -361,6 +414,12 @@ function summary(): void {
     const h = hunter.totals;
     log(`  loans: ${book.total} open, ${book.hot.length} watched closely; ${h.seen} went under, ${h.profitable} worth taking ($${h.usd.toFixed(2)}), ${h.sent} sent`);
   }
+  if (forecaster) {
+    const t = forecaster.totals;
+    log(`  tries: ${t.targets} loans kept ready, ${t.tries} tries worth making${engine ? ` (${t.sent} sent)` : ""} for $${t.costUsd.toFixed(2)}; ` +
+      `${t.taken} Aave loans taken by anyone ($${t.takenUsd.toFixed(2)}), ${t.near} we watched, ${t.covered} with a try of ours in the race, ${t.won} won`);
+    ledger.write({ type: "tries", at: Date.now(), ...t });
+  }
   if (rfq) {
     const q = rfq.totals;
     const top = [...q.best].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([n, b]) => `${n} ${b.toFixed(1)} bps`);
@@ -375,9 +434,11 @@ const every = setInterval(summary, 10 * 60_000);
 function stop(): void {
   clearInterval(every);
   feed.stop();
+  exchange.stop();
   rfq?.stop();
-  if (last) save(statePath, String(last));
-  if (book && book.total > 0) save(loansPath, JSON.stringify(book));
+  if (last) keep(statePath, String(last));
+  if (forecaster) keep(triesPath, JSON.stringify(forecaster));
+  if (book && book.total > 0) keep(loansPath, JSON.stringify(book));
   // Let the last reads finish before leaving.
   setTimeout(() => {
     summary();

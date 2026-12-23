@@ -1,0 +1,208 @@
+// The engine against a pretend node, for what a forked chain cannot show: several transactions in flight, nodes that
+// refuse, and gaps that never work.
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beforeEach, test } from "node:test";
+import { decodeFunctionData, encodeFunctionResult, keccak256, parseTransaction, type Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { WinRates } from "../src/bid.ts";
+import { ROUTES } from "../src/config.ts";
+import { Engine, type EngineDeps, type Landed } from "../src/engine.ts";
+import { kuroiAbi as abi } from "../src/generated/kuroi.ts";
+import type { Snapshot } from "../src/lens.ts";
+import { Safety } from "../src/safety.ts";
+import { ensureContract } from "../src/setup.ts";
+import { loadSettings } from "../src/settings.ts";
+import type { Outcome } from "../src/shadow.ts";
+
+const GWEI = 10n ** 9n;
+const BASE = 100n * GWEI;
+const CONTRACT = "0x00000000000000000000000000000000000000C1";
+const account = privateKeyToAccount(generatePrivateKey());
+
+/** What the pretend chain does. */
+let chain: {
+  sent: { nonce: number; gas: bigint; maxFee: bigint; tip: bigint; to: string; hash: Hex }[];
+  refuse: boolean;
+  landed: Map<Hex, { ok: boolean; block: number }>;
+  count: number;
+  asked: Map<number, number>;
+  slowRoute: number | null;
+};
+let log: any[];
+let landed: Landed[];
+
+const answer = (method: string, params: any[]): { result?: unknown; error?: { code: number; message: string } } => {
+  if (method === "eth_chainId") return { result: "0x8f" };
+  if (method === "eth_getCode") return { result: "0x01" };
+  if (method === "eth_getTransactionCount") return { result: `0x${chain.count.toString(16)}` };
+  if (method === "eth_getBalance") return { result: `0x${(300n * 10n ** 18n).toString(16)}` };
+  if (method === "eth_sendRawTransaction") {
+    if (chain.refuse) return { error: { code: -1, message: "not today" } };
+    const t = parseTransaction(params[0]);
+    const hash = keccak256(params[0]);
+    chain.sent.push({ nonce: t.nonce!, gas: t.gas!, maxFee: t.maxFeePerGas!, tip: t.maxPriorityFeePerGas!, to: t.to!, hash });
+    return { result: hash };
+  }
+  if (method === "eth_getTransactionReceipt") {
+    const l = chain.landed.get(params[0]);
+    if (!l) return { result: null };
+    return {
+      result: {
+        transactionHash: params[0], status: l.ok ? "0x1" : "0x0", gasUsed: "0x200000", effectiveGasPrice: "0x174876e800",
+        blockNumber: `0x${l.block.toString(16)}`, transactionIndex: "0x5", logs: [],
+      },
+    };
+  }
+  const data = params[0].data as string;
+  if (data.startsWith("0xf5000001")) {
+    const id = parseInt(data.slice(10, 12), 16);
+    chain.asked.set(id, (chain.asked.get(id) ?? 0) + 1);
+    if (id === chain.slowRoute) throw new Error("The operation was aborted due to timeout");
+    if (id === 3) return { error: { code: 3, message: "execution reverted" } };
+    return { result: method === "eth_estimateGas" ? "0xf4240" : `0x${(900_000).toString(16)}` };
+  }
+  if (data.startsWith("0xf5")) return { result: `0x${(500_000_000).toString(16)}` };
+  const { functionName, args } = decodeFunctionData({ abi, data: data as Hex }) as any;
+  const reply = (result: unknown) => ({ result: encodeFunctionResult({ abi, functionName, result } as never) });
+  if (functionName === "owner") return reply("0x00000000000000000000000000000000000000AA");
+  if (functionName === "executor") return reply(account.address);
+  const r = ROUTES[Number(args[0])]!;
+  return reply({ market: r.market, fee: r.key.fee, tickSpacing: r.key.tickSpacing, base: r.base, wrapper: r.wrapper });
+};
+const node = {
+  url: "http://pretend", resting: false, waitMs: 0, stats: { requests: 0, bytes: 0, rests: 0 },
+  batch: async (calls: { method: string; params: any[] }[]) => calls.map((c) => answer(c.method, c.params)),
+} as any;
+
+let deps: EngineDeps;
+beforeEach(() => {
+  chain = { sent: [], refuse: false, landed: new Map(), count: 0, asked: new Map(), slowRoute: null };
+  log = [];
+  landed = [];
+  const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
+  const live = {
+    contract: CONTRACT, key: "0x", dailyLossUsd: 2, dailyTriesUsd: 1, maxFeeUsd: 1, maxLiquidationFeeUsd: 2, minExpectedUsd: 0.002, maxTradeUsd: 2000, maxFailsInARow: 12, minBalanceMon: 10,
+  } as const;
+  deps = {
+    live, account, nodes: [node], sendNodes: [node],
+    prices: { usd: (_, x) => Number(x) / 1e6, monUsd: 0.0078 },
+    safety: new Safety(live, join(dir, "s.json"), join(dir, "STOP")),
+    ledger: { write: (r: object) => log.push(r) } as never,
+    rates: new WinRates(), saveRates: () => {}, onLanded: (r) => landed.push(r),
+  };
+});
+
+const none = { bestIn: 0n, bestProfit: 0n, probeBps: 0 };
+const gaps = (block: number, m: Record<number, bigint>) =>
+  ({ block, timestamp: block, routes: ROUTES.map((_, i) => ({ sides: [{ bestIn: 10n ** 9n, bestProfit: m[i] ?? 0n, probeBps: 0 }, none] })) }) as unknown as Snapshot;
+const loan = (user: string, gas = 1_500_000n) =>
+  ({
+    plan: { body: { kind: "aave", collateral: ROUTES[0]!.base, user: `0x${user.padStart(40, "0")}` }, token: ROUTES[0]!.base, amount: 1n, hops: [] },
+    ok: true, profit: 500_000_000n, gas, reason: "0x",
+  }) as unknown as Outcome;
+
+test("a gap that never works does not hide the next one, and is asked about ever more rarely", async () => {
+  const e = await Engine.create(deps);
+  assert.ok(await e.onSnapshot(gaps(1, { 3: 2_000_000n, 0: 900_000n }), BASE), "the good one is sent in the same block");
+  chain.sent = [];
+  chain.asked.clear();
+  const e2 = await Engine.create(deps);
+  for (let b = 1; b <= 100; b++) await e2.onSnapshot(gaps(b, { 3: 2_000_000n }), BASE);
+  assert.ok(chain.asked.get(3)! <= 7, `asked ${chain.asked.get(3)} times in 100 blocks`);
+});
+
+test("a slow node is not held against the gap", async () => {
+  const e = await Engine.create(deps);
+  chain.slowRoute = 0;
+  assert.equal(await e.onSnapshot(gaps(1, { 0: 900_000n }), BASE), null);
+  chain.slowRoute = null;
+  assert.ok(await e.onSnapshot(gaps(2, { 0: 900_000n }), BASE));
+});
+
+test("a small trade in flight does not hold up a liquidation, and one loan is not tried twice at once", async () => {
+  const e = await Engine.create(deps);
+  assert.ok(await e.onSnapshot(gaps(30, { 0: 900_000n }), BASE));
+  assert.equal(await e.onSnapshot(gaps(30, { 1: 900_000n }), BASE), null, "arbitrage goes one at a time");
+  const both = await Promise.all([e.onOutcome("aave", loan("a1"), 30, BASE), e.onOutcome("aave", loan("a2"), 30, BASE), e.onOutcome("aave", loan("a1"), 30, BASE)]);
+  assert.ok(both[0]);
+  assert.equal(both[2], null);
+  const nonces = chain.sent.map((t) => t.nonce);
+  assert.deepEqual([...nonces].sort(), nonces.map((_, i) => i), "every transaction has a nonce of its own, without holes");
+  // Monad leaves out the first, and rejects a block in which the rest add up to more than 10 MON.
+  const rest = chain.sent.slice(1).reduce((s, t) => s + t.gas * (BASE + t.tip), 0n);
+  assert.ok(rest <= 10n * 10n ** 18n, `${Number(rest) / 1e18} MON in flight`);
+});
+
+test("a second large bid within three blocks is held back, as Monad would reject it", async () => {
+  const e = await Engine.create(deps);
+  assert.ok(await e.onSnapshot(gaps(10, { 0: 900_000n }), BASE));
+  chain.landed.set(chain.sent[0]!.hash, { ok: true, block: 11 });
+  chain.count = 1;
+  await e.onHead(11, BASE);
+  assert.ok(e.idle);
+  assert.ok(await e.onForecast(loan("e1", 3_000_000n), 11, 3000n * GWEI), "9 MON fits: the first one does not count");
+  assert.equal(await e.onForecast(loan("e1", 3_000_000n), 12, 3000n * GWEI), null);
+  assert.match(e.lastSkip, /10 MON in-flight/);
+});
+
+test("a refused transaction with others behind it is replaced instead of blocking them for ever", async () => {
+  const e = await Engine.create(deps);
+  const o = loan("b1");
+  chain.refuse = true;
+  const first = e.onForecast(o, 50, BASE);
+  const second = e.onForecast(o, 50, BASE);
+  await Promise.all([first, second]);
+  chain.refuse = false;
+  await e.onHead(51, BASE);
+  const again = await e.onForecast(o, 52, BASE);
+  assert.ok(again);
+  const used = new Set(chain.sent.map((t) => t.nonce));
+  for (let n = 0; n < Math.max(...used); n++) assert.ok(used.has(n), `nonce ${n} was never filled`);
+});
+
+test("a replacement that does not land is replaced again, for more", async () => {
+  const e = await Engine.create(deps);
+  assert.ok(await e.onOutcome("aave", loan("c1"), 100, BASE));
+  for (let b = 101; b <= 126; b++) await e.onHead(b, BASE * 2n);
+  const cancels = chain.sent.slice(1);
+  assert.equal(cancels.length, 3);
+  for (let i = 1; i < cancels.length; i++) assert.ok(cancels[i]!.maxFee * 100n >= cancels[i - 1]!.maxFee * 110n, "nodes want at least 10% more");
+  assert.ok(cancels.every((c) => c.nonce === 0 && c.to.toLowerCase() === account.address.toLowerCase()));
+  chain.count = 1;
+  chain.landed.set(cancels[1]!.hash, { ok: true, block: 127 });
+  await e.onHead(127, BASE);
+  assert.ok(e.idle);
+  assert.equal(log.at(-1).won, false);
+});
+
+test("tries pay an exact price, stop at their budget and never count as a losing streak", async () => {
+  deps.safety = new Safety({ dailyLossUsd: 2, dailyTriesUsd: 0.01, maxFailsInARow: 2 }, join(mkdtempSync(join(tmpdir(), "kuroi-")), "s.json"), "/nonexistent/STOP");
+  const e = await Engine.create(deps);
+  const price = 102n * GWEI;
+  let sent = 0;
+  for (let b = 200; b < 220; b++) {
+    if (!(await e.onForecast(loan("d1", 2_000_000n), b, price))) continue;
+    const t = chain.sent.at(-1)!;
+    assert.deepEqual([t.maxFee, t.tip], [price, price]);
+    chain.landed.set(t.hash, { ok: false, block: b + 1 });
+    chain.count = ++sent;
+    await e.onHead(b + 1, BASE);
+  }
+  // Each costs 2,097,152 gas x 100 gwei x $0.0078 = $0.0016.
+  assert.equal(sent, 6);
+  assert.match(e.lastSkip, /budget for tries/);
+  assert.equal(deps.safety.refuse(0.1), null);
+  assert.ok(landed.every((l) => l.lane === "try" && !l.won && l.blocksWaited === 1));
+});
+
+test("never deploys a second contract because a node has lost sight of the first", async () => {
+  const cfg = loadSettings({ KUROI_MODE: "live", KUROI_OWNER: "0x00000000000000000000000000000000000000AA", KUROI_DATA_DIR: mkdtempSync(join(tmpdir(), "kuroi-")) });
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(join(cfg.dataDir, "contract.json"), JSON.stringify({ address: CONTRACT, owner: cfg.owner, tx: `0x${"1".repeat(64)}` }));
+  const blind = { ...node, batch: async (calls: any[]) => calls.map((c) => (c.method === "eth_getCode" ? { result: "0x" } : answer(c.method, c.params))) };
+  await assert.rejects(ensureContract(cfg, [blind], account, () => {}), /not deploying a second one/);
+  assert.equal(chain.sent.length, 0);
+});

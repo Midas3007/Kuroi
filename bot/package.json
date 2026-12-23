@@ -8,7 +8,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/unit.test.ts",
+    "test": "node --test test/unit.test.ts test/engine.test.ts test/tries.test.ts",
     "test:fork": "node --test test/engine.fork.test.ts test/liquidation.fork.test.ts",
     "typecheck": "tsc --noEmit",
     "abi": "node scripts/export-abi.ts",
@@ -20,6 +20,7 @@
     "losers": "node src/cli/losers.ts",
     "liquidations": "node src/cli/liquidations.ts",
     "liqtiming": "node src/cli/liqtiming.ts",
+    "backtest": "node src/cli/backtest.ts",
     "borrowers": "node src/cli/borrowers.ts"
   },
   "dependencies": {

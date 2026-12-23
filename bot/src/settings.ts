@@ -6,6 +6,8 @@ export type Strategy = (typeof STRATEGIES)[number];
 
 export interface Limits {
   dailyLossUsd: number;
+  /** The part of the daily loss that may go on tries sent before a loan can be liquidated. 0 turns them off. */
+  dailyTriesUsd: number;
   maxFeeUsd: number;
   maxLiquidationFeeUsd: number;
   minExpectedUsd: number;
@@ -51,11 +53,11 @@ const list = (v: string | undefined, fallback: string[]) => {
   return xs.length > 0 ? xs : fallback;
 };
 
-const positive = (env: Env, name: string, fallback: number): number => {
+const positive = (env: Env, name: string, fallback: number, zeroToo = false): number => {
   const raw = env[name];
   if (!raw) return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a number above zero`);
+  if (!Number.isFinite(n) || n < 0 || (n === 0 && !zeroToo)) throw new Error(`${name} must be a number ${zeroToo ? "of zero or more" : "above zero"}`);
   return n;
 };
 
@@ -91,6 +93,7 @@ export function loadSettings(env: Env): Settings {
     mode,
     limits: {
       dailyLossUsd: positive(env, "KUROI_DAILY_LOSS_USD", 2),
+      dailyTriesUsd: positive(env, "KUROI_DAILY_TRIES_USD", 1, true),
       maxFeeUsd: positive(env, "KUROI_MAX_FEE_USD", 1),
       maxLiquidationFeeUsd: positive(env, "KUROI_MAX_LIQUIDATION_FEE_USD", 2),
       minExpectedUsd: positive(env, "KUROI_MIN_EXPECTED_USD", 0.002),

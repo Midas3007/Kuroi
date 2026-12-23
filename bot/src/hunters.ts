@@ -21,7 +21,12 @@ export interface Desk {
   kyber: Kyber;
   ledger: Ledger;
   log: (s: string) => void;
-  fire: (kind: "aave" | "morpho" | "rfq", o: Outcome) => Promise<Hex | null>;
+  /** @param prepared The plan was made before the loan crossed its line, and is sent without another check. */
+  fire: (kind: "aave" | "morpho" | "rfq", o: Outcome, prepared?: boolean) => Promise<Hex | null>;
+  /** Sends a liquidation of a loan that is still healthy. null while only watching, "refused" when a limit says no. */
+  blind: (o: Outcome, priceWei: bigint) => Promise<Hex | "refused" | null>;
+  /** The sale prepared for a loan before it crossed its line. */
+  prepared?: (l: Loan) => Outcome | null;
   head: () => number;
 }
 
@@ -38,7 +43,8 @@ export class LiquidationHunter {
   private readonly known = new Set<string>();
   private readonly d: Desk;
   private readonly book: LoanBook;
-  private busy = false;
+  /** Loans being worked on, and whether they are waiting for Kyber, which can take seconds. */
+  private readonly working = new Map<string, "plan" | "kyber">();
   private refreshing = false;
   private catching = false;
 
@@ -49,15 +55,21 @@ export class LiquidationHunter {
 
   /** Call with the loans that are under the line in `block`. */
   async onUnder(under: Loan[], block: number): Promise<void> {
-    if (this.busy || under.length === 0) return;
-    this.busy = true;
-    try {
-      const ready = under.filter((l) => (this.retryAt.get(loanKey(l))?.block ?? 0) <= block).sort((a, b) => b.debtUsd - a.debtUsd);
-      // Two at a time keeps one block's work inside one block's time.
-      await Promise.all(ready.slice(0, 2).map((l) => this.hunt(l, block)));
-    } finally {
-      this.busy = false;
-    }
+    const ready = under
+      .filter((l) => !this.working.has(loanKey(l)) && (this.retryAt.get(loanKey(l))?.block ?? 0) <= block)
+      .sort((a, b) => b.debtUsd - a.debtUsd);
+    // Two at a time keeps one block's work inside one block's time. Those waiting for Kyber do not count.
+    const free = 2 - [...this.working.values()].filter((w) => w === "plan").length;
+    await Promise.all(
+      ready.slice(0, Math.max(0, free)).map(async (l) => {
+        this.working.set(loanKey(l), "plan");
+        try {
+          await this.hunt(l, block);
+        } finally {
+          this.working.delete(loanKey(l));
+        }
+      }),
+    );
   }
 
   private async hunt(l: Loan, block: number): Promise<void> {
@@ -69,11 +81,28 @@ export class LiquidationHunter {
       this.totals.seen++;
     }
     const t = Date.now();
+    const ahead = d.prepared?.(l);
+    const struck = ahead ? await d.fire(l.proto, ahead, true) : null;
+    if (struck) {
+      this.totals.sent++;
+      this.retryAt.set(key, { block: block + 4, fails: 0 });
+      const usd = usdOf(d)(ahead!);
+      d.ledger.write({ type: "loan", block, proto: l.proto, user: l.user, health: l.health, debtUsd: l.debtUsd, profitUsd: usd, gas: ahead!.gas, prepared: true, ms: Date.now() - t, hash: struck });
+      return d.log(`loan ${l.proto} ${l.user.slice(0, 10)} owes $${l.debtUsd.toFixed(0)}, prepared for $${usd.toFixed(2)}  block ${block}  sent ${struck}`);
+    }
     const takes =
       l.proto === "aave" ? aaveTakes(l.user, await this.book.holdingsOf(l.user)) : morphoTakes(l, await this.book.morphoLoan(l));
     const sellable = takes.filter((x) => exits(x.collateral, x.token, 1).length > 0);
     let best = sellable.length > 0 ? await bestTake(d.shadow, sellable, block, usdOf(d)) : null;
-    if (!best && l.proto === "morpho") best = await this.viaKyber(l, block);
+    if (!best && l.proto === "morpho") {
+      // Kyber is slow and answers one question at a time, so only one loan waits for it.
+      if ([...this.working.values()].includes("kyber")) {
+        this.retryAt.set(key, { block: block + 8, fails: this.retryAt.get(key)?.fails ?? 0 });
+        return;
+      }
+      this.working.set(key, "kyber");
+      best = await this.viaKyber(l, block);
+    }
     const usd = best ? usdOf(d)(best) : 0;
     const hash = best && usd > 0 ? await d.fire(l.proto, best) : null;
 

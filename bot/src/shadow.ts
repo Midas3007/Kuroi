@@ -47,12 +47,13 @@ export class Shadow {
     };
   }
 
-  async run(plans: Plan[], block: number, tag: number | "latest" = "latest"): Promise<Outcome[]> {
+  /** @param pretend Changes to the chain's state that only hold inside this call. */
+  async run(plans: Plan[], block: number, tag: number | "latest" = "latest", pretend: object = {}): Promise<Outcome[]> {
     if (plans.length === 0) return [];
     const datas = plans.map((p) => encodePlan(p, block + 1000));
     const data = encodeFunctionData({ abi: shadowAbi, functionName: "run", args: [this.init, this.taker, datas] });
     const call = { to: SHADOW, data, gas: hex(CALL_GAS) };
-    const params = [call, tag === "latest" ? tag : hex(tag), this.overrides];
+    const params = [call, tag === "latest" ? tag : hex(tag), { ...pretend, ...this.overrides }];
     const res = await fastest(this.nodes, { method: "eth_call", params }, { timeoutMs: 4000, hedgeMs: this.hedgeMs });
     const [, used, out] = decodeFunctionResult({ abi: shadowAbi, functionName: "run", data: res as Hex });
     if (used.toLowerCase() !== this.taker.toLowerCase()) throw new Error(`shadow ran at ${used}, expected ${this.taker}`);

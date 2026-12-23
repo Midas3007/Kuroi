@@ -15,10 +15,18 @@ function bitsOf(item: Hex): number[] {
   return [0, 2, 4].map((i) => ((h[i]! << 8) | h[i + 1]!) & 2047);
 }
 
+/** Whether a block may have logged this address or topic. Sometimes yes by accident, never no by mistake. */
+export const mayHold = (bloom: Hex | null, ...items: Hex[]): boolean => {
+  const b = Buffer.from(bloom?.slice(2) ?? "", "hex");
+  return b.length !== 256 || items.every((x) => hasBits(b, bitsOf(x)));
+};
+
 const hasBits = (bloom: Buffer, bits: number[]) => bits.every((b) => (bloom[255 - (b >> 3)]! >> (b & 7)) & 1);
 
 /** Everything is checked again after this many blocks (about 10 s), for whatever moves without an event, such as interest. */
 const FULL_EVERY = 33;
+/** Loans more often (about 3 s): some markets on Morpho use price feeds that announce a change in ways we do not know. */
+const LOANS_EVERY = 11;
 
 /**
  * Knows what has to be read again. Each block header has a filter of the addresses and topics that logged something in
@@ -42,7 +50,7 @@ export class Changes {
     const bloom = Buffer.from(h.bloom?.slice(2) ?? "", "hex");
     const moved = (items: number[][]) => all || bloom.length !== 256 || items.some((bits) => hasBits(bloom, bits));
     this.routeBits.forEach((items, i) => moved(items) && this.due.set(i, h.number));
-    if (moved(this.priceBits)) this.due.set(-1, h.number);
+    if (h.number % LOANS_EVERY === 0 || moved(this.priceBits)) this.due.set(-1, h.number);
   }
 
   get routes(): number[] {
