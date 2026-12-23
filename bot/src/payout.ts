@@ -18,10 +18,12 @@ const names = new Map<Address, string>(Object.entries(TOKENS).map(([name, t]) =>
 export interface Payout {
   nodes: Endpoint[];
   contract: Address;
-  /** The contract that shares the money. null: everything goes straight to the owner. */
+  /** The contract that pays the costs and shares the rest. null: everything goes straight to the owner. */
   split: Address | null;
   /** address(0) is native MON. */
   tokens: readonly Address[];
+  /** Set when the bot shuts down for good: no more gas is taken from the profit. */
+  last?: boolean;
   /** Leave a token for another day when less than this is waiting. 0 sends everything. */
   minUsd: number;
   usd: (token: Address, amount: bigint) => number | null;
@@ -63,7 +65,10 @@ export async function payOut(p: Payout): Promise<boolean> {
     }
     return r;
   };
-  for (const [i, token] of p.tokens.entries()) {
+  // MON and WMON refill the gas without a swap, so they go first. The rest of the gas and the hosting come out of USDC.
+  const first: Address[] = [ADDR.native, ADDR.wmon, ADDR.usdc];
+  const rank = (t: Address) => (first.includes(t) ? first.indexOf(t) : first.length);
+  for (const [i, token] of [...p.tokens.entries()].sort(([, a], [, b]) => rank(a) - rank(b))) {
     const here = found[i]!;
     const kuru = token === ADDR.usdc ? onKuru : 0n;
     const waiting = split ? found[n + i]! - found[2 * n + i]! : 0n;
@@ -73,21 +78,33 @@ export async function payOut(p: Payout): Promise<boolean> {
     if (p.minUsd > 0 && (p.usd(token, total) ?? 0) < p.minUsd) continue;
     const before = failed;
     const name = names.get(token) ?? token;
-    if (kuru > 0n) await step(contract, encodeFunctionData({ abi: kuroiAbi, functionName: "withdrawKuru", args: [token, kuru] }), `${name} on Kuru`);
-    if (here > 0n) await step(contract, encodeFunctionData({ abi: kuroiAbi, functionName: "sweep", args: [token] }), name);
-    const usd = p.usd(token, total);
-    const worth = usd === null ? "" : ` ($${usd.toFixed(2)})`;
+    let arrived = waiting > 0n;
+    if (kuru > 0n && (await step(contract, encodeFunctionData({ abi: kuroiAbi, functionName: "withdrawKuru", args: [token, kuru] }), `${name} on Kuru`))) arrived = true;
+    if (here > 0n && (await step(contract, encodeFunctionData({ abi: kuroiAbi, functionName: "sweep", args: [token] }), name))) arrived = true;
+    const worth = (x: bigint) => {
+      const usd = p.usd(token, x);
+      return usd === null ? "" : ` ($${usd.toFixed(2)})`;
+    };
     if (!split) {
-      if (failed === before) p.log(`PAID ${name}${worth} to the owner`);
+      if (failed === before) p.log(`PAID ${name}${worth(total)} to the owner`);
       continue;
     }
-    const r = await step(split, encodeFunctionData({ abi: splitAbi, functionName: "pay", args: [token] }), `sharing ${name}`);
+    if (!arrived) continue;
+    const r = await step(split, encodeFunctionData({ abi: splitAbi, functionName: p.last ? "payWithoutGas" : "pay", args: [token] }), `sharing ${name}`);
     const events = (r?.logs ?? []).filter((l) => l.address.toLowerCase() === split.toLowerCase())
       .map((l) => decodeEventLog({ abi: splitAbi, data: l.data as Hex, topics: l.topics as never }));
-    const paid = events.filter((e) => e.eventName === "Paid").length;
-    if (r) p.log(`PAID ${name}${worth} to ${paid} wallets`);
-    for (const e of events)
+    let shared = 0n;
+    let wallets = 0;
+    for (const e of events) {
+      if (e.eventName === "GasPaid") p.log(`COSTS gas: ${name}${worth(e.args.amount)}`);
+      if (e.eventName === "HostingPaid") p.log(`COSTS hosting: ${name}${worth(e.args.amount)}`);
       if (e.eventName === "SetAside") p.log(`payout: ${e.args.wallet} could not receive ${name}. Its share waits in ${split}, and that wallet can claim it`);
+      if (e.eventName !== "Paid") continue;
+      shared += e.args.amount;
+      wallets++;
+    }
+    if (wallets > 0) p.log(`PAID ${name}${worth(shared)} to ${wallets} wallets`);
+    else if (r) p.log(`payout: the costs took all the ${name}`);
   }
   return failed === 0;
 }

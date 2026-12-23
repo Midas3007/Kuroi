@@ -13,7 +13,7 @@ realistically earn, is in [docs/FINDINGS.md](docs/FINDINGS.md).
 | - | - |
 | `bot/` | The bot and the research tools (TypeScript, Node 22.18+) |
 | `contracts/src/KuroiArb.sol` | The trading contract |
-| `contracts/src/KuroiSplit.sol` | Shares the profit between wallets |
+| `contracts/src/KuroiSplit.sol` | Pays the costs, then shares the profit between wallets |
 | `contracts/src/lens/` | Read-only helpers that run inside an `eth_call`. Never deployed |
 | `docs/FINDINGS.md` | What we measured, and what changed from the original plan |
 
@@ -121,7 +121,8 @@ All settings are in [bot/.env.example](bot/.env.example).
 
 **Who can do what.** The owner wallet controls the contract. The bot's key can only fire trades and send
 the profit *where it was fixed to go at deployment*: the owner, or the contract that shares it. Someone who steals the bot's key can waste
-its gas money, but cannot take profit from the contract.
+its gas money. When the profit is shared, they can also draw the daily gas refill (at most 300 MON a day by default, about $2.50) until
+you revoke the key. They cannot take anything else.
 
 **Payouts.** Once a day, soon after midnight UTC, the bot sends out all profit. Tokens worth less than `KUROI_PAYOUT_MIN_USD` ($1)
 wait for a later day. A stopped bot pays nothing until it is resumed or retired; the money waits in the contract.
@@ -137,17 +138,25 @@ KUROI_SPLIT=0xYou:28,0xAna:24,0xBen:24,0xEve:24
 Only the proportions count. The bot then deploys `KuroiSplit` along with the trading contract, and pays it every day; it passes the money
 on in the same minute.
 
+**Costs come out first**, so the bot can keep running on its own. The contract works them out itself, in this order:
+
+1. **Gas.** The bot's wallet is filled back up to `KUROI_GAS_TARGET_MON` (300). A cut in USDC is swapped to MON by the bot, at no worse than 2%
+   below Aave's price. If half the gas is gone in the middle of a busy day, the bot does an extra payout at once.
+2. **Hosting.** `KUROI_HOSTING_USD_MONTH` ($15), by the second, goes to `KUROI_OWNER`, because Railway only takes cards. It comes out of USDC
+   profit. What a poor day cannot cover stays due and is taken from the next profit.
+
+Everything after that is shared. Good to know:
+
 - **No private key is needed for it**, so the owner's key stays offline. The bot can start a payment, but not choose where it goes.
-- **The shares are fixed.** Nobody can change them, the owner included, and profit already earned can only go to the members. Everyone can
+- **The shares and costs are fixed.** Nobody can change them, the owner included, and profit already earned can only go to the members. Everyone can
   check this on a block explorer. Whoever runs the bot can still stop it, or start a new one with new shares for future profit.
 - **A member can move their own share** to a new wallet with `changeWallet`. Nobody else can, so a lost wallet keeps its share until the
   shares are set anew.
 - **If one wallet cannot receive a token**, its part is set aside for it to `claim` and the others are paid as usual.
-- **To set new shares**, use `KUROI_MODE=retire`, which pays everyone first. Then change `KUROI_SPLIT`, go live and send the bot MON again.
+- **To set new shares or costs**, use `KUROI_MODE=retire`, which pays everyone first. Then change the settings, go live and send the bot MON again.
 - **People are paid in the tokens that were earned**, mostly USDC and WMON, on Monad. Use wallets whose keys you hold. An exchange's deposit
   address may not credit them.
-- **Costs are not taken off first.** The shares are of the trading profit. Gas comes out of the bot's MON, which somebody has to top up, and
-  hosting is separate.
+- **The first MON** has to come from someone. After that, refills need profit: if the bot earns less than it spends, it runs dry and only watches.
 
 ## Stopping it
 
@@ -164,5 +173,6 @@ save its state, for example because the disk is full.
 **The logs** grow by 13-31 MB a day. Finished days are compressed to about a tenth. If the volume still fills up, the oldest
 `watch-` file goes first. `trades-` files are never deleted.
 
-**To collect everything**, set `KUROI_MODE=retire`. The bot pays out all profit, sends its leftover MON to the owner, then stops. Do this
+**To collect everything**, set `KUROI_MODE=retire`. The bot pays out all profit and its leftover MON (to
+everyone if the profit is shared, otherwise to the owner), then stops. Do this
 before deleting the service or its volume.

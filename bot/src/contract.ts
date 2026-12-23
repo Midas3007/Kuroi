@@ -1,11 +1,26 @@
 import { encodeDeployData, type Address, type Hex } from "viem";
 import { ADDR, ROUTES } from "./config.ts";
 import { kuroiAbi, kuroiInit, splitAbi, splitInit } from "./generated/kuroi.ts";
-import type { Share } from "./settings.ts";
+import type { Costs, Share } from "./settings.ts";
 
-/** Creates the contract that shares profit between wallets. */
-export function splitData(shares: readonly Share[]): Hex {
-  return encodeDeployData({ abi: splitAbi, bytecode: splitInit, args: [shares.map((s) => ({ wallet: s.wallet, parts: BigInt(s.parts) }))] });
+/**
+ * Creates the contract that pays the costs and shares the rest of the profit between wallets.
+ * @param kuroi The trading contract, which is deployed right after it.
+ * @param host Who pays the hosting bill.
+ */
+export function splitData(shares: readonly Share[], costs: Costs, kuroi: Address, host: Address): Hex {
+  return encodeDeployData({
+    abi: splitAbi,
+    bytecode: splitInit,
+    args: [
+      shares.map((s) => ({ wallet: s.wallet, parts: BigInt(s.parts) })),
+      {
+        kuroi, host, usdc: ADDR.usdc, wmon: ADDR.wmon, oracle: ADDR.aaveOracle,
+        gasTarget: BigInt(Math.round(costs.gasTargetMon * 1000)) * 10n ** 15n,
+        hostingPerDay: BigInt(Math.round((costs.hostingUsdMonth * 12e6) / 365)),
+      },
+    ],
+  });
 }
 
 /**

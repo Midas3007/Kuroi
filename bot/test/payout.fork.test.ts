@@ -63,7 +63,7 @@ after(() => {
   anvil.kill();
 });
 
-test("shares the profit of a real gap between three wallets, and starts over with new shares", async () => {
+test("takes gas and hosting from the profit of a real gap, shares the rest between three wallets, and starts over with new shares", async () => {
   const home = mkdtempSync(join(tmpdir(), "kuroi-split-"));
   const settings = (split: string, mode = "live") => loadSettings({ KUROI_MODE: mode, KUROI_OWNER: me, KUROI_DATA_DIR: home, KUROI_SPLIT: split });
   const cfg = settings(`${me}:40,${ana}:30,${ben}:30`);
@@ -72,8 +72,9 @@ test("shares the profit of a real gap between three wallets, and starts over wit
   const c = await ensureContract(cfg, [node], bot, console.log);
   assert.ok("address" in c && c.split);
   assert.deepEqual(await ensureContract(cfg, [node], bot, () => assert.fail("must not deploy twice")), c);
-  await assert.rejects(ensureContract(settings(`${me}:41,${ana}:30,${ben}:30`), [node], bot, () => {}), /shares are fixed/);
-  await assert.rejects(ensureContract(settings(""), [node], bot, () => {}), /shares are fixed/);
+  await assert.rejects(ensureContract(settings(`${me}:41,${ana}:30,${ben}:30`), [node], bot, () => {}), /shares and costs are fixed/);
+  await assert.rejects(ensureContract({ ...cfg, costs: { ...cfg.costs, hostingUsdMonth: 99 } }, [node], bot, () => {}), /costs are fixed/);
+  await assert.rejects(ensureContract(settings(""), [node], bot, () => {}), /shares and costs are fixed/);
 
   const limits = { ...cfg.limits, dailyLossUsd: 5, maxFeeUsd: 5, maxTradeUsd: 5000 };
   const engine = await Engine.create({
@@ -89,8 +90,11 @@ test("shares the profit of a real gap between three wallets, and starts over wit
   assert.ok(hash, engine.lastSkip);
   while (!engine.idle) await engine.onHead(await head(), BASE_FEE);
 
-  const start = await Promise.all([me, ana, ben].map(usdcOf));
-  const lines: string[] = [];
+  // The bot is 150 MON short.
+  await rpc("anvil_setBalance", bot.address, hex(parseEther("150")));
+  await rpc("evm_mine");
+  const start = await Promise.all([me, ana, ben, bot.address].map(usdcOf));
+  const lines = [] as string[];
   // Blocks keep coming while a payout waits for its transactions.
   const beat = setInterval(() => void head().then((b) => engine.onHead(b, BASE_FEE)).catch(() => {}), 100);
   const pay = (minUsd: number) => payOut({
@@ -102,27 +106,50 @@ test("shares the profit of a real gap between three wallets, and starts over wit
     },
   });
   assert.equal(await pay(1000), true);
-  assert.deepEqual(lines, [], "too little to bother");
+  assert.equal(lines.length, 0, "too little to bother");
   assert.equal(await pay(1), true, lines.join("\n"));
-  const got = (await Promise.all([me, ana, ben].map(usdcOf))).map((x, i) => x - start[i]!);
+  const now = (await Promise.all([me, ana, ben, bot.address].map(usdcOf))).map((x, i) => x - start[i]!);
+  const gas = now.pop()!;
+  assert.ok(gas > 1_000_000n && gas < 5_000_000n, `150 MON of gas should be a few dollars at the most, got ${gas}`);
+  const got = now;
   const total = got.reduce((a, b) => a + b);
+  assert.ok(lines[0]!.startsWith("COSTS gas: USDC"), lines.join("\n"));
   console.log(`paid out ${got.map((x) => `$${Number(x) / 1e6}`).join(", ")}`);
-  assert.ok(total > 5_900_000n, `only ${total}`);
-  assert.ok(Math.abs(Number(got[0]! * 10n - total * 4n)) < 40 && got[1] === got[2], got.join(" "));
+  assert.ok(total + gas > 5_900_000n, `only ${total}`);
+  // Hosting runs by the second, and the owner gets it, so allow for the minute or so the test itself takes.
+  assert.ok(Math.abs(Number(got[0]! * 10n - total * 4n)) < 20_000 && got[1] === got[2], got.join(" "));
   assert.equal(await usdcOf(c.address), 0n);
   lines.length = 0;
   assert.equal(await pay(0), true);
-  assert.deepEqual(lines, [], "nothing left, so nothing is sent");
+  assert.equal(lines.length, 0, "nothing left, so nothing is sent");
+
+  // A day later there is a day of hosting to pay as well. The gas is already in the bot's wallet, so none is taken again.
+  // Kuru is empty by now: it refuses withdrawals while its price feed is old, and time does not move a frozen fork's feeds.
+  await rpc("evm_increaseTime", 86_400);
+  await rpc("anvil_dealERC20", c.address, ADDR.usdc, hex(10_000_000n));
+  const [m0, a0] = [await usdcOf(me), await usdcOf(ana)];
+  lines.length = 0;
+  assert.equal(await pay(1), true, lines.join("\n"));
+  const [m, a] = [(await usdcOf(me)) - m0, (await usdcOf(ana)) - a0];
+  const hosting = 10_000_000n - (a * 10n) / 3n;
+  assert.ok(hosting > 490_000n && hosting < 500_000n, `about $0.49, got ${hosting}`);
+  assert.ok(m - hosting - (a * 4n) / 3n < 10n, "the owner pays the hosting bill, so gets that and a 40% share");
+  assert.ok(lines.some((l) => l.startsWith("COSTS hosting: USDC")), lines.join("\n"));
   clearInterval(beat);
   while (!engine.idle) await engine.onHead(await head(), BASE_FEE);
 
-  // MON that ended up in the contract is shared as well; the bot's own MON goes back to the owner.
+  // MON that ended up in the contract is shared, and so are the bot's own MON and its gas money that is still in USDC.
+  await rpc("anvil_setBalance", bot.address, hex(parseEther("290")));
+  const before = await usdcOf(ana);
   await rpc("anvil_setBalance", c.address, hex(parseEther("10")));
   const mon = await Promise.all([me, ana].map(monOf));
   const next = settings(`${me}:25,${ana}:25,${ben}:25,${eve}:25`, "retire");
   await retire(next, [node], bot, [ADDR.usdc, ADDR.wmon], console.log);
-  assert.equal((await monOf(ana)) - mon[1]!, parseEther("3"));
-  assert.ok((await monOf(me)) - mon[0]! > parseEther("1900"));
+  const [mine, hers] = [(await monOf(me)) - mon[0]!, (await monOf(ana)) - mon[1]!];
+  assert.ok(hers > parseEther("89.4") && hers < parseEther("90"), `30% of 300 MON, less a little gas: ${hers}`);
+  assert.ok(mine * 3n - hers * 4n < 100n && hers * 4n - mine * 3n < 100n);
+  assert.equal(await usdcOf(bot.address), 0n);
+  assert.ok((await usdcOf(ana)) - before >= (gas * 29n) / 100n);
   assert.ok(!existsSync(join(home, "contract.json")) && !existsSync(join(home, "split.json")));
   assert.ok(readdirSync(home).includes(`contract-${getAddress(c.address)}.json`));
 

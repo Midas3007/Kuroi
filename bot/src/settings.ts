@@ -27,6 +27,14 @@ export interface Share {
   parts: number;
 }
 
+/** Taken from the profit before it is shared. */
+export interface Costs {
+  /** The bot's wallet is filled back up to this much MON. */
+  gasTargetMon: number;
+  /** Paid to the owner, whose card pays the hosting bill. */
+  hostingUsdMonth: number;
+}
+
 export interface Settings {
   ws: string[];
   http: string[];
@@ -46,6 +54,8 @@ export interface Settings {
   owner: Address | null;
   /** Who shares the profit. null: all of it goes to the owner. */
   split: Share[] | null;
+  /** Only used when the profit is shared. */
+  costs: Costs;
   /** A token is paid out once a day, when at least this much of it is waiting. */
   payoutMinUsd: number;
   /** Optional: without it the bot makes its own key and keeps it in the data folder. */
@@ -111,6 +121,13 @@ export function loadSettings(env: Env): Settings {
   // The address holds a key, so the message must not repeat it.
   if (privateNode && !/^https:\/\//.test(privateNode)) throw new Error("MONAD_PRIVATE_URL must start with https://");
 
+  const minBalanceMon = positive(env, "KUROI_MIN_BALANCE_MON", 10);
+  const costs = { gasTargetMon: positive(env, "KUROI_GAS_TARGET_MON", 300, true), hostingUsdMonth: positive(env, "KUROI_HOSTING_USD_MONTH", 15, true) };
+  // Above this the money would be meant for something else. The refill is also what a stolen key could draw each day.
+  if (costs.gasTargetMon > 100_000 || (costs.gasTargetMon > 0 && costs.gasTargetMon < 3 * minBalanceMon))
+    throw new Error("KUROI_GAS_TARGET_MON must be 0, or between three times KUROI_MIN_BALANCE_MON and 100000");
+  if (costs.hostingUsdMonth > 1000) throw new Error("KUROI_HOSTING_USD_MONTH is in dollars a month and cannot be above 1000");
+
   const volume = env.RAILWAY_VOLUME_MOUNT_PATH;
   return {
     ws: list(env.MONAD_WS_URLS, PUBLIC_WS),
@@ -130,10 +147,11 @@ export function loadSettings(env: Env): Settings {
       minExpectedUsd: positive(env, "KUROI_MIN_EXPECTED_USD", 0.002),
       maxTradeUsd: positive(env, "KUROI_MAX_TRADE_USD", 2000),
       maxFailsInARow: positive(env, "KUROI_MAX_FAILS_IN_A_ROW", 12),
-      minBalanceMon: positive(env, "KUROI_MIN_BALANCE_MON", 10),
+      minBalanceMon,
     },
     owner: owner ? getAddress(owner) : null,
     split: parseSplit(env.KUROI_SPLIT, owner as Address | null),
+    costs,
     payoutMinUsd: positive(env, "KUROI_PAYOUT_MIN_USD", 1),
     key: key as Hex | null,
     resume: env.KUROI_RESUME || null,

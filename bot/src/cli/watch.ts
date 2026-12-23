@@ -26,6 +26,7 @@ import { fetchScales, hex, must } from "../market.ts";
 import { TOKENS } from "../plan.ts";
 import { payOut } from "../payout.ts";
 import { Prices } from "../prices.ts";
+import { refuel } from "../refuel.ts";
 import { Endpoint, fastest, host, runAll } from "../rpc.ts";
 import { Safety } from "../safety.ts";
 import { loadSettings } from "../settings.ts";
@@ -90,6 +91,7 @@ function keep(path: string, text: string): void {
 let engine: Engine | null = null;
 let contract: `0x${string}` | null = null;
 let split: `0x${string}` | null = null;
+let wallet: `0x${string}` | null = null;
 let starting = false;
 /** Deploys the contract if there is none yet, then starts trading. Called again each minute until it works. */
 async function goLive(): Promise<void> {
@@ -111,6 +113,7 @@ async function goLive(): Promise<void> {
     });
     contract = c.address;
     split = c.split;
+    wallet = account.address;
     desk.shadow = new Shadow(nodes, c.address);
     log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, profit ${c.split ? `shared between ${cfg.split!.length} wallets by ${c.split}` : "to the owner"} once a day, daily loss limit $${cfg.limits.dailyLossUsd}`);
     if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Set KUROI_RESUME to any new value to start again`);
@@ -125,11 +128,18 @@ const utcDay = () => new Date().toISOString().slice(0, 10);
 let paidDay: string = existsSync(payoutPath) ? JSON.parse(readFileSync(payoutPath, "utf8")).day : utcDay();
 if (cfg.mode === "live") keep(payoutPath, JSON.stringify({ day: paidDay }));
 let paying = false;
+let lastRefill = 0;
 let payTries = 0;
-/** Once a day, soon after midnight UTC, or as soon as the bot is back if it was down then. Never while a trade is in flight. */
+/**
+ * Once a day, soon after midnight UTC, or as soon as the bot is back if it was down then. Never while a trade is in flight.
+ * Also when half the gas is gone: a busy day can use a tank in hours, and that is the worst time to run dry.
+ */
 async function payDay(): Promise<void> {
   const day = utcDay();
-  if (!engine?.idle || !contract || paying || day === paidDay) return;
+  if (!engine?.idle || !contract || paying) return;
+  const low = split !== null && engine.mon < cfg.costs.gasTargetMon / 2 && Date.now() - lastRefill > 3600_000;
+  if (day === paidDay && !low) return;
+  if (low) lastRefill = Date.now();
   paying = true;
   try {
     const e = engine;
@@ -137,6 +147,8 @@ async function payDay(): Promise<void> {
       nodes, contract, split, tokens: Object.values(TOKENS), minUsd: cfg.payoutMinUsd, usd: (t, x) => prices.usd(t, x),
       run: (to, data) => e.errand(to, data), log,
     });
+    if (split && wallet) await refuel({ nodes, kyber: desk.kyber, wallet, usd: (t, x) => prices.usd(t, x), run: (to, data) => e.errand(to, data), log });
+    if (day === paidDay) return;
     // Whatever keeps failing waits for tomorrow, still safe in the contracts.
     if (!fine && ++payTries < 3) return;
     payTries = 0;

@@ -181,6 +181,11 @@ export class Engine {
     return this.busy.size === 0 && this.nonces.pending.size === 0;
   }
 
+  /** MON in the bot's wallet that is not promised to anything. */
+  get mon(): number {
+    return Number(this.balance - this.waiting()) / 1e18;
+  }
+
   private free(lane: Lane): boolean {
     return !this.busy.has(lane) && ![...this.nonces.pending.values()].some((p) => p.lane === lane);
   }

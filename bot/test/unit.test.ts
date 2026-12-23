@@ -9,12 +9,14 @@ import { gunzipSync } from "node:zlib";
 import { decodeDeployData, encodeAbiParameters, keccak256 } from "viem";
 import { chooseBid, LADDER, LIQUIDATION_LADDER, WinRates } from "../src/bid.ts";
 import { ADDR, ROUTES } from "../src/config.ts";
-import { deployData } from "../src/contract.ts";
+import { hex } from "../src/market.ts";
+import { deployData, splitData } from "../src/contract.ts";
+import { refuel } from "../src/refuel.ts";
 import { decodeKuruFills, kuruLeg } from "../src/events.ts";
 import { bundle, GAP_LENS, LOAN_LENS } from "../src/bundle.ts";
 import { Changes, PRICE_UPDATE } from "../src/changes.ts";
 import { HeadRace, type Head } from "../src/feed.ts";
-import { kuroiAbi, kuroiInit } from "../src/generated/kuroi.ts";
+import { kuroiAbi, kuroiInit, splitAbi, splitInit } from "../src/generated/kuroi.ts";
 import { Ledger } from "../src/ledger.ts";
 import { Nonces } from "../src/nonce.ts";
 import { encodePlan, exits, TOKENS } from "../src/plan.ts";
@@ -72,6 +74,73 @@ test("reads who shares the profit, and refuses anything odd", () => {
   assert.throws(() => read(`${me}:28,${ana}:24,${ana.toLowerCase()}:24`), /same wallet twice/);
   assert.throws(() => read(`${ana}:24`), /KUROI_OWNER is missing/);
   assert.throws(() => read(`${me}:28,0x${"0".repeat(40)}:1`), /zero address/);
+});
+
+test("costs have defaults and limits, and reach the contract in its own units", () => {
+  const me = "0x754704Bc059F8C67012fEd69BC8A327a5aafb603";
+  const read = (env: Record<string, string>) => loadSettings({ KUROI_OWNER: me, ...env }).costs;
+  assert.deepEqual(read({}), { gasTargetMon: 300, hostingUsdMonth: 15 });
+  assert.deepEqual(read({ KUROI_GAS_TARGET_MON: "0", KUROI_HOSTING_USD_MONTH: "0" }), { gasTargetMon: 0, hostingUsdMonth: 0 });
+  assert.throws(() => read({ KUROI_GAS_TARGET_MON: "20" }), /GAS_TARGET/, "it would hardly be above the least the bot keeps");
+  assert.throws(() => read({ KUROI_GAS_TARGET_MON: "1000000" }), /GAS_TARGET/);
+  assert.throws(() => read({ KUROI_HOSTING_USD_MONTH: "15000000" }), /dollars a month/);
+  const { args } = decodeDeployData({ abi: splitAbi, bytecode: splitInit, data: splitData([{ wallet: me, parts: 100 }], read({}), ADDR.morpho, me) });
+  assert.equal(args[1].gasTarget, 300n * 10n ** 18n);
+  assert.equal(args[1].hostingPerDay, 493_151n);
+  assert.equal(args[1].kuroi, ADDR.morpho);
+  assert.equal(args[1].host, me);
+});
+
+test("turns its gas money into MON, but only at a fair price", async () => {
+  const wallet = "0x00000000000000000000000000000000000000e1";
+  const setup = (o: { wmon?: bigint; usdc?: bigint; allowed?: bigint; rate?: number; fail?: string } = {}) => {
+    const ran: string[] = [];
+    const said: string[] = [];
+    let mon = 0n;
+    const node = {
+      url: "http://pretend", resting: false, waitMs: 0, stats: { requests: 0, bytes: 0, rests: 0 },
+      batch: async (calls: { method: string; params: any[] }[]) => calls.map(({ method, params }) => {
+        if (method === "eth_getBalance") return { result: hex(mon) };
+        if (params[0].data.startsWith("0xdd62ed3e")) return { result: hex(o.allowed ?? 0n) };
+        return { result: hex((params[0].to === ADDR.wmon ? o.wmon : o.usdc) ?? 0n) };
+      }),
+    } as any;
+    const out = (x: bigint) => BigInt(Math.round((Number(x) / 1e6 / 0.008) * (o.rate ?? 1))) * 10n ** 18n;
+    return {
+      ran, said,
+      go: () => refuel({
+        nodes: [node], wallet, log: (s) => said.push(s),
+        usd: (t, x) => (t === ADDR.usdc ? Number(x) / 1e6 : (Number(x) / 1e18) * 0.008),
+        kyber: {
+          preview: async (tokenIn, tokenOut, amountIn) => ({ tokenIn, tokenOut, amountIn, amountOut: out(amountIn), summary: {} }),
+          firm: async (p) => ({ type: "router", to: p.tokenOut, router: ADDR.kyberRouter, data: "0xabcd" }),
+        },
+        run: async (to, data) => {
+          const what = to === ADDR.wmon ? "unwrap" : to === ADDR.usdc ? "approve" : "swap";
+          ran.push(what);
+          if (what === o.fail) return null;
+          if (what === "swap") mon += out(o.usdc!);
+          return {};
+        },
+      }),
+    };
+  };
+  const both = setup({ wmon: 10n ** 20n, usdc: 2_400_000n });
+  await both.go();
+  assert.deepEqual(both.ran, ["unwrap", "approve", "swap"]);
+  assert.match(both.said.at(-1)!, /REFUELLED 300\.0 MON for \$2\.40/);
+
+  const cases = [
+    { with: { usdc: 100_000n }, ran: [], why: "too little to be worth a swap" },
+    { with: { usdc: 2_400_000n, rate: 0.9 }, ran: [], why: "a bad price is refused" },
+    { with: { usdc: 2_400_000n, allowed: 2_400_000n }, ran: ["swap"], why: "approved the last time" },
+    { with: { usdc: 2_400_000n, fail: "approve" }, ran: ["approve"], why: "no swap without the approval" },
+  ];
+  for (const c of cases) {
+    const t = setup(c.with);
+    await t.go();
+    assert.deepEqual(t.ran, c.ran, c.why);
+  }
 });
 
 test("plan calls match the contract's packed layout", () => {
