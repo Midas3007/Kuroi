@@ -9,6 +9,7 @@ import { after, before, test } from "node:test";
 import { getAddress, parseEther, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { WinRates } from "../src/bid.ts";
+import { bundle, forgetDeployed, HELPERS, unbundle } from "../src/bundle.ts";
 import { ADDR, ROUTES } from "../src/config.ts";
 import { Engine } from "../src/engine.ts";
 import { Ledger } from "../src/ledger.ts";
@@ -19,7 +20,7 @@ import { holdings, hostingDue, payOut } from "../src/payout.ts";
 import { Endpoint, type RpcCall, type RpcResult } from "../src/rpc.ts";
 import { Safety } from "../src/safety.ts";
 import { loadSettings } from "../src/settings.ts";
-import { ensureContract, retire } from "../src/setup.ts";
+import { ensureContract, ensureHelpers, retire } from "../src/setup.ts";
 
 const GAP_BLOCK = 131685594;
 const PORT = 20_000 + (process.pid % 20_000);
@@ -168,4 +169,42 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   await rpc("anvil_setBalance", bot.address, hex(parseEther("2000")));
   const again = await ensureContract({ ...next, mode: "live" }, [node], bot, console.log);
   assert.ok("address" in again && again.split && again.address !== c.address && again.split !== c.split);
+});
+
+test("puts the read-only helpers on chain once, and gets the same answers from them", async () => {
+  await rpc("anvil_setBalance", bot.address, hex(parseEther("12")));
+  const said: string[] = [];
+  const log = (x: string) => void said.push(x);
+  const scan = async () => {
+    const { to, data } = scanCall(ROUTES);
+    const req = bundle([{ to, data }], hex(Number(await rpc("eth_blockNumber"))));
+    return { sent: JSON.stringify(req).length, codes: Object.keys(req.params[2] as object).length, answer: unbundle(await rpc("eth_call", ...req.params))[0] };
+  };
+  const nonce = async () => Number(await rpc("eth_getTransactionCount", bot.address, "latest"));
+  try {
+    const n = await nonce();
+    await ensureHelpers([node], null, 10, log);
+    await ensureHelpers([node], bot, 10, log);
+    assert.equal(await nonce(), n, "nothing is sent when only watching, or when the MON is needed for trading");
+    assert.match(said.join(), /too little MON/);
+    assert.equal((await scan()).codes, 1);
+
+    await rpc("anvil_setBalance", bot.address, hex(parseEther("20")));
+    await ensureHelpers([node], bot, 10, log);
+    assert.equal(await nonce(), n + HELPERS.length, said.join("\n"));
+    const spent = 20 - Number(await monOf(bot.address)) / 1e18;
+    console.log(`both helpers cost ${spent.toFixed(3)} MON`);
+    assert.ok(spent < 1);
+    const after = await scan();
+    forgetDeployed();
+    const before = await scan();
+    assert.deepEqual([before.codes, after.codes], [1, 0]);
+    assert.equal(after.answer, before.answer);
+    assert.ok(after.sent < before.sent / 2);
+    await ensureHelpers([node], null, 10, log);
+    assert.equal((await scan()).codes, 0, "found again after a restart");
+    assert.equal(await nonce(), n + HELPERS.length);
+  } finally {
+    forgetDeployed();
+  }
 });

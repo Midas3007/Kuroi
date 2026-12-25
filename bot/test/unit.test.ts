@@ -13,7 +13,7 @@ import { hex } from "../src/market.ts";
 import { deployData, splitData } from "../src/contract.ts";
 import { refuel } from "../src/refuel.ts";
 import { decodeKuruFills, kuruLeg } from "../src/events.ts";
-import { bundle, GAP_LENS, LOAN_LENS } from "../src/bundle.ts";
+import { bundle, forgetDeployed, GAP_LENS, HELPERS, LOAN_LENS, useDeployed } from "../src/bundle.ts";
 import { Changes, PRICE_UPDATE } from "../src/changes.ts";
 import { HeadRace, type Head } from "../src/feed.ts";
 import { kuroiAbi, kuroiInit, splitAbi, splitInit } from "../src/generated/kuroi.ts";
@@ -470,19 +470,21 @@ test("only reads what a block touched, and everything when it cannot be sure", (
   assert.deepEqual([c.routes, c.loans], [[2, 4], false]);
   c.onHead({ number: 103, bloom: bloomOf(ROUTES[2]!.market, PRICE_UPDATE[0]!) });
   c.done(102, [2, 4], false);
-  assert.deepEqual([c.routes, c.loans], [[2], true], "touched again while block 102 was being read");
+  assert.deepEqual([c.routes, c.loans, c.urgent], [[2], true, true], "touched again while block 102 was being read");
   c.done(103, [2], true);
+  assert.equal(c.urgent, false);
 
   c.onHead({ number: 105, bloom: bloomOf() });
-  assert.deepEqual([c.routes, c.loans], [all, true], "block 104 never arrived");
+  assert.deepEqual([c.routes, c.loans, c.urgent], [all, true, true], "block 104 never arrived, and a price may have moved in it");
   c.done(105, all, true);
   c.onHead({ number: 106, bloom: null });
   assert.deepEqual([c.routes, c.loans], [all, true], "a node that leaves the filter out");
   c.done(106, all, true);
   for (let n = 107; n < 132; n++) c.onHead({ number: n, bloom: bloomOf() });
   assert.deepEqual(c.routes, []);
+  assert.deepEqual([c.loans, c.urgent], [true, false], "a routine look at the loans");
   c.onHead({ number: 132, bloom: bloomOf() });
-  assert.deepEqual([c.routes, c.loans], [all, true], "every 33 blocks regardless");
+  assert.deepEqual([c.routes, c.loans, c.urgent], [all, true, false], "every 33 blocks regardless");
 });
 
 test("requests carry only the helper code they use", () => {
@@ -490,6 +492,16 @@ test("requests carry only the helper code they use", () => {
   assert.deepEqual(with_(ADDR.v4Quoter), []);
   assert.deepEqual(with_(GAP_LENS, GAP_LENS), [GAP_LENS]);
   assert.deepEqual(with_(GAP_LENS, LOAN_LENS), [GAP_LENS, LOAN_LENS]);
+
+  const gap = HELPERS.find((h) => h.standIn === GAP_LENS)!;
+  useDeployed(gap);
+  try {
+    assert.deepEqual(with_(GAP_LENS, LOAN_LENS), [LOAN_LENS], "one that is on chain is not sent");
+    const sent = JSON.stringify(bundle([{ to: GAP_LENS, data: "0x" }])).toLowerCase();
+    assert.ok(sent.includes(gap.address.slice(2).toLowerCase()) && !sent.includes(GAP_LENS.slice(2).toLowerCase()), "it is called where it is");
+  } finally {
+    forgetDeployed();
+  }
 });
 
 /** Local stand-ins for nodes. */

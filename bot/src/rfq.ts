@@ -31,11 +31,12 @@ export interface RfqResult {
 /** Our own price for one leg, on whichever of Kuru and v4 pays more. null when neither answers. */
 async function venueQuote(nodes: Endpoint[], r: Route, buy: boolean, amountIn: bigint): Promise<{ venue: "kuru" | "v4"; out: bigint } | null> {
   const single = { poolKey: r.key, zeroForOne: buy === r.quoteIsC0, exactAmount: amountIn, hookData: "0x" } as const;
+  // This only finds candidates, and Kyber is slower than either node, so the second node is asked only if the first is slow.
   const [kuru, v4] = unbundle(
     await fastest(nodes, bundle([
       { to: r.market, data: encodeFunctionData({ abi, functionName: "estimateSwap", args: [buy, amountIn] }) },
       { to: ADDR.v4Quoter, data: encodeFunctionData({ abi, functionName: "quoteExactInputSingle", args: [single] }) },
-    ])),
+    ]), { hedgeMs: 80 }),
   );
   const k = kuru ? decodeFunctionResult({ abi, functionName: "estimateSwap", data: kuru })[1] : 0n;
   const v = v4 ? decodeFunctionResult({ abi, functionName: "quoteExactInputSingle", data: v4 })[0] : 0n;

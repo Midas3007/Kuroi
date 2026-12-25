@@ -6,8 +6,9 @@ import {IERC4626} from "../interfaces/IERC20.sol";
 import {PoolKey, IV4Quoter} from "../interfaces/IUniswapV4.sol";
 
 /// @notice Read-only helper that finds the best-sized Kuru <-> Uniswap v4 round trip.
-/// @dev Never deployed. The bot runs it through `eth_call` with a state override, so one RPC call returns every
-///      route priced against one consistent block, including past blocks on archive nodes.
+/// @dev It holds nothing and can change nothing. The bot runs it through `eth_call`, so one RPC call returns every route
+///      priced against one consistent block. A state override supplies its code, also for past blocks on archive nodes.
+///      In live mode the bot puts it on chain, so that its code need not be sent with every request.
 ///      All profits are in quote atoms, after both venues' trading fees and before gas.
 contract GapLens {
     struct Route {

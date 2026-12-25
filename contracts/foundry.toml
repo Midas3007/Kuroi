@@ -12,7 +12,7 @@ cbor_metadata = false
 # Foundry >= 1.8: run tests with Monad's gas schedule and transaction rules.
 network = "monad"
 
-# The lenses are sent along with requests instead of being deployed, so they are built for size.
+# The lenses are often sent along with requests, so they are built for size.
 additional_compiler_profiles = [{ name = "small", optimizer_runs = 1 }]
 compilation_restrictions = [{ paths = "src/lens/**", optimizer_runs = 1 }]
 

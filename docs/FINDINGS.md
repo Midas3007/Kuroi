@@ -145,7 +145,10 @@ Limits worth knowing:
   110 ms. A paid node would mostly buy reliability.
 - The block header flagged every price change in 700 blocks checked and every loan change in 400, so 60-75% of price
   reads could be skipped.
-- It sends roughly 150-200 GB a month in quiet markets, down from 660 GB before that. Expect more on busy days.
+- Hosting: about 130 GB a month when only watching, by Railway's own meter over 15 quiet minutes, with 80 MB of memory and 3% of a
+  processor. That is about $8. Live mode would have been about $12, because it asked two nodes at once. With the helpers on chain, tighter
+  loan lists, and two nodes only when a price just moved, we expect about 70 GB and $5. That is an estimate from one quiet minute, not yet
+  seen on a bill. Busy days cost more.
 - Aave liquidations of tokens with no pool in the bot's table are skipped. Morpho ones fall back to KyberSwap.
 
 Not built: several trading wallets. Not done: a testnet run. Kuru's testnet has

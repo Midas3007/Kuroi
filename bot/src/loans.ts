@@ -1,4 +1,4 @@
-import { decodeFunctionResult, encodeFunctionData, type Address, type Hex } from "viem";
+import { concatHex, decodeFunctionResult, encodeFunctionData, numberToHex, type Address, type Hex } from "viem";
 import type { Log } from "./arbs.ts";
 import { bundle, LOAN_LENS, unbundle, type Read } from "./bundle.ts";
 import { ADDR } from "./config.ts";
@@ -181,8 +181,8 @@ export class LoanBook {
     const reads: Read[] = [];
     const read = (functionName: "aaveHealth" | "morphoLoans", args: unknown[]) =>
       reads.push({ to: LOAN_LENS, data: encodeFunctionData({ abi: loanLensAbi, functionName, args } as never) });
-    if (users.length > 0) read("aaveHealth", [ADDR.aavePool, users]);
-    if (positions.length > 0) read("morphoLoans", [ADDR.morpho, positions.map((p) => p.market.id), positions.map((p) => p.user)]);
+    if (users.length > 0) read("aaveHealth", [ADDR.aavePool, concatHex(users)]);
+    if (positions.length > 0) read("morphoLoans", morphoArgs(positions));
     const decode = (res: (Hex | null)[]): Loan[] => {
       if (res.some((r) => r === null)) throw new Error("a loan read failed");
       const out: Loan[] = [];
@@ -223,11 +223,16 @@ export class LoanBook {
   }
 
   async morphoLoan(l: Loan): Promise<{ collateral: bigint; borrowShares: bigint }> {
-    const args = [ADDR.morpho, [l.market!.id], [l.user]] as const;
-    const data = encodeFunctionData({ abi: loanLensAbi, functionName: "morphoLoans", args });
+    const data = encodeFunctionData({ abi: loanLensAbi, functionName: "morphoLoans", args: morphoArgs([{ market: l.market!, user: l.user }]) });
     const [r] = unbundle(await fastest(this.nodes, bundle([{ to: LOAN_LENS, data }])));
     return decodeFunctionResult({ abi: loanLensAbi, functionName: "morphoLoans", data: r! })[1][0]!;
   }
+}
+
+/** Many loans share a market, so each market is named once and the loans point to it. */
+function morphoArgs(positions: { market: MorphoMarket; user: Address }[]): [Address, Hex[], Hex] {
+  const ids = [...new Set(positions.map((p) => p.market.id))];
+  return [ADDR.morpho, ids, concatHex(positions.flatMap((p) => [numberToHex(ids.indexOf(p.market.id), { size: 2 }), p.user]))];
 }
 
 const ratio = (h: bigint) => (h > 100n * LINE ? 100 : Number(h) / 1e18);

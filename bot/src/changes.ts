@@ -39,18 +39,22 @@ export class Changes {
   private readonly routeBits: number[][][];
   private readonly priceBits = PRICE_UPDATE.map(bitsOf);
   private last = 0;
+  /** The last block in which a price feed moved, while the loans have not been read since. */
+  private priced = 0;
 
   constructor(routes: readonly Route[] = ROUTES) {
     this.routeBits = routes.map((r) => [bitsOf(r.market), bitsOf(r.poolId)]);
   }
 
   onHead(h: Pick<Head, "number" | "bloom">): void {
-    const all = h.number !== this.last + 1 || h.bloom === null || h.number % FULL_EVERY === 0;
+    const missed = h.number !== this.last + 1;
+    const all = missed || h.bloom === null || h.number % FULL_EVERY === 0;
     this.last = h.number;
     const bloom = Buffer.from(h.bloom?.slice(2) ?? "", "hex");
     const moved = (items: number[][]) => all || bloom.length !== 256 || items.some((bits) => hasBits(bloom, bits));
     this.routeBits.forEach((items, i) => moved(items) && this.due.set(i, h.number));
     if (h.number % LOANS_EVERY === 0 || moved(this.priceBits)) this.due.set(-1, h.number);
+    if (missed || bloom.length !== 256 || this.priceBits.some((bits) => hasBits(bloom, bits))) this.priced = h.number;
   }
 
   get routes(): number[] {
@@ -61,6 +65,11 @@ export class Changes {
     return this.due.has(-1);
   }
 
+  /** Whether loans may just have gone under, rather than only being due for a routine look. Every millisecond counts then. */
+  get urgent(): boolean {
+    return this.priced > 0;
+  }
+
   /** Call when the set of loans to watch has changed. */
   touchLoans(): void {
     this.due.set(-1, this.last);
@@ -68,6 +77,7 @@ export class Changes {
 
   /** Call after a good read at `block`. Anything touched after that block stays due. */
   done(block: number, routes: number[], loans: boolean): void {
+    if (loans && this.priced <= block) this.priced = 0;
     for (const i of loans ? [...routes, -1] : routes) if (this.due.get(i)! <= block) this.due.delete(i);
   }
 }

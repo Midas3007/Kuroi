@@ -14,7 +14,7 @@ realistically earn, is in [docs/FINDINGS.md](docs/FINDINGS.md).
 | `bot/` | The bot and the research tools (TypeScript, Node 22.18+) |
 | `contracts/src/KuroiArb.sol` | The trading contract |
 | `contracts/src/KuroiSplit.sol` | Pays the costs, then shares the profit between wallets |
-| `contracts/src/lens/` | Read-only helpers that run inside an `eth_call`. Never deployed |
+| `contracts/src/lens/` | Read-only helpers that run inside an `eth_call`. In live mode the bot puts two of them on chain |
 | `docs/FINDINGS.md` | What we measured, and what changed from the original plan |
 
 ## Watch
@@ -68,6 +68,8 @@ The bot runs on Monad's free public nodes.
   it. A free plan is enough. If its plan runs out, the public nodes carry on.
 
 Every 10 minutes the log shows how much data was sent. Railway charges $0.05 per GB for it, which is most of the hosting cost.
+In live mode the bot first puts its two read-only helpers on chain, once, for about 0.22 MON. Until then their code goes along with
+every request, which is about 60% of the traffic.
 
 ## Research tools
 

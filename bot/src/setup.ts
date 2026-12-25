@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { encodeFunctionData, erc20Abi, getAddress, getContractAddress, keccak256, type Address, type Hex, type PrivateKeyAccount } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { DEPLOYER, HELPERS, useDeployed } from "./bundle.ts";
 import { ADDR, CHAIN_ID } from "./config.ts";
 import type { Log } from "./arbs.ts";
 import { deployData, splitData } from "./contract.ts";
@@ -160,6 +161,41 @@ export async function ensureContract(
     deployData(owner, account.address, payee), gas, nonce + (create ? 1 : 0), "contract", (at, tx) => store(cfg, "contract.json", { address: at, owner, payee, tx }),
   );
   return { address, split: split?.address ?? null };
+}
+
+/**
+ * Uses the read-only helpers on chain where they exist, and with an account puts the missing ones there, for about 0.2 MON
+ * together. Without them their code goes along with every request, which is most of what the bot sends and is billed for.
+ * The bot works without them, so nothing here may keep it from trading.
+ */
+export async function ensureHelpers(
+  nodes: Endpoint[], account: PrivateKeyAccount | null, keepMon: number, log: (s: string) => void, chainId = CHAIN_ID,
+): Promise<void> {
+  for (const h of HELPERS) {
+    try {
+      const there = async () => (await must(nodes, [{ method: "eth_getCode", params: [h.address, "latest"] }]))[0].toLowerCase() === h.code.toLowerCase();
+      if (!(await there())) {
+        if (!account) continue;
+        const [est, price] = await must(nodes, [
+          { method: "eth_estimateGas", params: [{ from: account.address, to: DEPLOYER, data: h.create }] }, { method: "eth_gasPrice", params: [] },
+        ]);
+        const gas = (BigInt(est) * 11n) / 10n;
+        const { nonce, balance } = await nonceAndBalance(nodes, account.address);
+        if (balance < gas * BigInt(price) * 2n + BigInt(Math.ceil(keepMon * 1.5)) * 10n ** 18n) {
+          log("too little MON to put a helper on chain; its code is sent along with each request instead");
+          continue;
+        }
+        const r = await sendAndWait(nodes, account, { to: DEPLOYER, data: h.create, gas, nonce }, chainId);
+        log(`helper put on chain at ${h.address}, for ${mon(gas * BigInt(price))} MON, in ${r.transactionHash}`);
+        // Give the slowest node time to have it too.
+        await new Promise((ok) => setTimeout(ok, 3000));
+        if (!(await there())) throw new Error("it is not there");
+      }
+      useDeployed(h);
+    } catch (e) {
+      log(`helper ${h.address} is not used: ${String(e).slice(0, 160)}`);
+    }
+  }
 }
 
 /**

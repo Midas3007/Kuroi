@@ -59,7 +59,9 @@ interface IMorphoOracle {
     function price() external view returns (uint256);
 }
 
-/// @notice Read-only view of who can be liquidated. Never deployed: the bot runs it inside an `eth_call`.
+/// @notice Read-only view of who can be liquidated. It holds nothing and can change nothing. The bot runs it inside an
+///         `eth_call`, and in live mode puts it on chain so that its code need not be sent with every request.
+/// @dev Lists come tightly packed, because the bot sends them every few blocks and its host charges for traffic.
 contract LoanLens {
     struct Holding {
         address asset;
@@ -78,16 +80,18 @@ contract LoanLens {
         uint128 borrowShares;
     }
 
-    function aaveHealth(IPool pool, address[] calldata users)
+    /// @param users Addresses of 20 bytes each, back to back.
+    function aaveHealth(IPool pool, bytes calldata users)
         external
         view
         returns (uint256 blockNumber, uint256[] memory health, uint256[] memory debtBase)
     {
         blockNumber = block.number;
-        health = new uint256[](users.length);
-        debtBase = new uint256[](users.length);
-        for (uint256 i; i < users.length; ++i) {
-            (, debtBase[i],,,, health[i]) = pool.getUserAccountData(users[i]);
+        uint256 n = users.length / 20;
+        health = new uint256[](n);
+        debtBase = new uint256[](n);
+        for (uint256 i; i < n; ++i) {
+            (, debtBase[i],,,, health[i]) = pool.getUserAccountData(address(bytes20(users[i * 20:])));
         }
     }
 
@@ -110,15 +114,17 @@ contract LoanLens {
         }
     }
 
-    function morphoLoans(IMorphoView morpho, bytes32[] calldata ids, address[] calldata users)
+    /// @param loans 22 bytes each, back to back: the position of the market in `ids` (2 bytes), then the borrower.
+    function morphoLoans(IMorphoView morpho, bytes32[] calldata ids, bytes calldata loans)
         external
         view
         returns (uint256 blockNumber, Loan[] memory out)
     {
         blockNumber = block.number;
-        out = new Loan[](ids.length);
-        for (uint256 i; i < ids.length; ++i) {
-            out[i] = _loan(morpho, ids[i], users[i]);
+        out = new Loan[](loans.length / 22);
+        for (uint256 i; i < out.length; ++i) {
+            bytes calldata l = loans[i * 22:];
+            out[i] = _loan(morpho, ids[uint16(bytes2(l))], address(bytes20(l[2:])));
         }
     }
 

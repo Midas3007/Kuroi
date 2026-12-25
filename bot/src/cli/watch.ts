@@ -31,7 +31,7 @@ import { refuel } from "../refuel.ts";
 import { Endpoint, fastest, host, runAll } from "../rpc.ts";
 import { Safety } from "../safety.ts";
 import { loadSettings } from "../settings.ts";
-import { ensureContract, executorAccount, retire, save } from "../setup.ts";
+import { ensureContract, ensureHelpers, executorAccount, retire, save } from "../setup.ts";
 import { Shadow } from "../shadow.ts";
 import { SWITCHES, Switches, type SwitchName } from "../switches.ts";
 import { Telegram } from "../telegram.ts";
@@ -106,6 +106,7 @@ if (cfg.mode === "retire") {
 }
 
 const scales = await fetchScales(slow);
+await ensureHelpers(slow, null, 0, log);
 const prices = new Prices(slow);
 await prices.start();
 
@@ -142,6 +143,7 @@ async function goLive(): Promise<void> {
     }
     waitingFor = null;
     if (cfg.resume && safety.resume(cfg.resume)) log("resumed by KUROI_RESUME");
+    await ensureHelpers(nodes, account, cfg.limits.minBalanceMon, log);
     engine = await Engine.create({
       live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, sendNodes, privateNode, prices, safety, rates,
       ledger: trades,
@@ -327,6 +329,11 @@ const scanOptions = cfg.mode === "live" ? { maxIn: BigInt(Math.floor(cfg.limits.
 const call = scanCall(ROUTES, scanOptions);
 /** While only watching, wait this long before asking a second node: it nearly halves the traffic we pay for. */
 const WATCH_HEDGE_MS = 200;
+/**
+ * Asking two nodes at once is about 11 ms faster (63 against 74) but doubles the traffic, which the host bills. Loans whose
+ * price just moved are worth that. For the rest the second is only asked when the first is slower than usual.
+ */
+const CALM_HEDGE_MS = 80;
 const statePath = join(cfg.dataDir, "last-block.json");
 let last = existsSync(statePath) ? Number(JSON.parse(readFileSync(statePath, "utf8"))) : 0;
 let swept = 0;
@@ -423,10 +430,11 @@ async function scanHead(head: Head): Promise<void> {
 async function readChanges(head: Head, due: number[], loans: ReturnType<LoanBook["hotChecks"]> | undefined): Promise<number | null> {
   const scan = due.length > 0 ? [scanCall(due.map((i) => ROUTES[i]!), scanOptions)] : [];
   const withPrices = forecaster !== null && loans !== undefined;
+  const urgent = loans !== undefined && changes.urgent;
   const req = bundle([...scan, ...(withPrices ? [prices.request()] : []), ...(loans?.reads ?? [])], hex(head.number));
   // The node we ask can be a moment behind the one that announced the block.
   for (let i = 0; i < 6; i++) {
-    const r = await fastest(nodes, req, { hedgeMs: engine ? 0 : WATCH_HEDGE_MS }).catch(() => null);
+    const r = await fastest(nodes, req, { hedgeMs: !engine ? WATCH_HEDGE_MS : urgent ? 0 : CALM_HEDGE_MS }).catch(() => null);
     if (typeof r === "string") {
       const res = unbundle(r);
       if (due.length > 0) {
