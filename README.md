@@ -6,7 +6,7 @@ Trading bot for Monad with three strategies in one contract, all paid for with b
 - **rfq**: KyberSwap quotes that are better than Kuru or v4
 - **liquidations**: loans on Aave v3 and Morpho Blue that fall below their safety line
 
-**Status: nothing is deployed and trading is off by default.** What we measured, and how much each strategy can
+**Status: the bot runs on Railway in watch-only mode. No contract is deployed, and trading is off by default.** What we measured, and how much each strategy can
 realistically earn, is in [docs/FINDINGS.md](docs/FINDINGS.md).
 
 | Folder | What it is |
