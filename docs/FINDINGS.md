@@ -112,6 +112,14 @@ bot now records every comparison, so the live log will settle it.
 KyberSwap's quotes cannot use v4 pools here: v4 can be entered once per transaction and our contract is already
 inside it. 1inch and 0x need API keys and are not connected.
 
+**Two more places checked on 25 December 2026, neither added:**
+
+- **1inch.** Its router is on Monad and the contract could use it, but the free plan takes 0.30% of each swap, and the best edge
+  in the bot's KyberSwap logs that afternoon was 0.04%. In samples of about 4 hours of blocks, 3 transactions filled a 1inch order.
+- **Crystal**, an order book quoted almost only by one market maker. Of our seven pairs it only has MON. Over 200,000 blocks (17
+  hours), 68 gaps against v4 were worth more than gas, $4.27 in all. Kuru offered $2.13 of that in the same blocks, so Crystal
+  adds $2.14, for someone who wins every one. Most were gone within a block. No gap against Kuru was found after 216 Kuru trades.
+
 ## 4. What changed from the original plan
 
 - **Kuru was redeployed around 15 October 2026.** `placeAndExecuteMarketBuy(..., isMargin, isFillOrKill)` from the build
