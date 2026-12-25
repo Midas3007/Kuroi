@@ -30,6 +30,8 @@ const BASE_FEE = 100n * 10n ** 9n;
 const wallet = (n: number) => privateKeyToAccount(`0x${(0x6b75726f6900 + n).toString(16).padStart(64, "0")}`);
 const [me, ana, ben, eve] = [wallet(0x31), wallet(0x41), wallet(0x42), wallet(0x43)].map((w) => w.address) as [Address, Address, Address, Address];
 const bot = wallet(0x32);
+/** Gets the money for hosting, and no share. */
+const host = wallet(0x44).address;
 
 /** The fork fetches state from mainnet the first time it is touched, far slower than the engine would wait for a real node. */
 class Patient extends Endpoint {
@@ -67,15 +69,17 @@ after(() => {
 
 test("takes gas and hosting from the profit of a real gap, shares the rest between three wallets, and starts over with new shares", async () => {
   const home = mkdtempSync(join(tmpdir(), "kuroi-split-"));
-  const settings = (split: string, mode = "live") => loadSettings({ KUROI_MODE: mode, KUROI_OWNER: me, KUROI_DATA_DIR: home, KUROI_SPLIT: split });
+  const settings = (split: string, mode = "live") => loadSettings({ KUROI_MODE: mode, KUROI_OWNER: me, KUROI_DATA_DIR: home, KUROI_SPLIT: split, KUROI_HOSTING_WALLET: host });
   const cfg = settings(`${me}:40,${ana}:30,${ben}:30`);
   await rpc("anvil_setBalance", bot.address, hex(parseEther("2000")));
   await assert.rejects(ensureContract(settings(`${me}:40,${bot.address}:30`), [node], bot, () => {}), /bot's own wallet/);
+  await assert.rejects(ensureContract({ ...cfg, costs: { ...cfg.costs, hostingWallet: bot.address } }, [node], bot, () => {}), /HOSTING_WALLET must not be the bot/);
   const c = await ensureContract(cfg, [node], bot, console.log);
   assert.ok("address" in c && c.split);
   assert.deepEqual(await ensureContract(cfg, [node], bot, () => assert.fail("must not deploy twice")), c);
   await assert.rejects(ensureContract(settings(`${me}:41,${ana}:30,${ben}:30`), [node], bot, () => {}), /shares and costs are fixed/);
   await assert.rejects(ensureContract({ ...cfg, costs: { ...cfg.costs, hostingUsdMonth: 99 } }, [node], bot, () => {}), /costs are fixed/);
+  await assert.rejects(ensureContract({ ...cfg, costs: { ...cfg.costs, hostingWallet: eve } }, [node], bot, () => {}), /costs are fixed/);
   await assert.rejects(ensureContract(settings(""), [node], bot, () => {}), /shares and costs are fixed/);
 
   const limits = { ...cfg.limits, dailyLossUsd: 5, maxFeeUsd: 5, maxTradeUsd: 5000 };
@@ -119,12 +123,11 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   assert.ok(lines[0]!.startsWith("COSTS gas: USDC"), lines.join("\n"));
   console.log(`paid out ${got.map((x) => `$${Number(x) / 1e6}`).join(", ")}`);
   assert.ok(total + gas > 5_900_000n, `only ${total}`);
-  // Hosting runs by the second, and the owner gets it, so allow for the minute or so the test itself takes.
-  assert.ok(Math.abs(Number(got[0]! * 10n - total * 4n)) < 20_000 && got[1] === got[2], got.join(" "));
+  assert.ok(Math.abs(Number(got[0]! * 10n - total * 4n)) < 100 && got[1] === got[2], got.join(" "));
   assert.equal(await usdcOf(c.address), 0n);
   // What Telegram reports is what the wallets got.
   const usd = (x: bigint) => Number(x) / 1e6;
-  assert.ok(Math.abs(sum.gasUsd - usd(gas)) < 1e-6 && Math.abs(sum.sharedUsd + sum.hostingUsd - usd(total)) < 1e-5, JSON.stringify(sum));
+  assert.ok(Math.abs(sum.gasUsd - usd(gas)) < 1e-6 && Math.abs(sum.sharedUsd - usd(total)) < 1e-5 && Math.abs(sum.hostingUsd - usd(await usdcOf(host))) < 1e-6, JSON.stringify(sum));
   assert.equal(sum.to[getAddress(ana)], usd(got[1]!));
   assert.equal(Object.keys(sum.to).length, 3);
   lines.length = 0;
@@ -140,13 +143,16 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   assert.ok(due > 0.49 && due < 0.5, `about a day of $15 a month, got ${due}`);
   const held = await holdings({ nodes: [node], contract: c.address, split: c.split, tokens: [ADDR.native, ADDR.usdc] });
   assert.equal(held[1]!.here, 10_000_000n);
-  const [m0, a0] = [await usdcOf(me), await usdcOf(ana)];
+  const [m0, a0, h0, g0] = [await usdcOf(me), await usdcOf(ana), await usdcOf(host), await usdcOf(bot.address)];
   lines.length = 0;
   assert.equal(await pay(1), true, lines.join("\n"));
   const [m, a] = [(await usdcOf(me)) - m0, (await usdcOf(ana)) - a0];
-  const hosting = 10_000_000n - (a * 10n) / 3n;
+  const hosting = (await usdcOf(host)) - h0;
+  // What the bot has spent on gas since the first payout.
+  const topUp = (await usdcOf(bot.address)) - g0;
+  assert.ok(topUp >= 0n && topUp < 5_000n, `${topUp}`);
   assert.ok(hosting > 490_000n && hosting < 500_000n, `about $0.49, got ${hosting}`);
-  assert.ok(m - hosting - (a * 4n) / 3n < 10n, "the owner pays the hosting bill, so gets that and a 40% share");
+  assert.ok(Math.abs(Number(m * 3n - a * 4n)) < 10 && Math.abs(Number(hosting + topUp + (a * 10n) / 3n - 10_000_000n)) < 10, `hosting goes to its own wallet, and the rest is shared: ${[m, a, hosting, topUp]}`);
   assert.ok(lines.some((l) => l.startsWith("COSTS hosting: USDC")), lines.join("\n"));
   clearInterval(beat);
   while (!engine.idle) await engine.onHead(await head(), BASE_FEE);
@@ -169,6 +175,23 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   await rpc("anvil_setBalance", bot.address, hex(parseEther("2000")));
   const again = await ensureContract({ ...next, mode: "live" }, [node], bot, console.log);
   assert.ok("address" in again && again.split && again.address !== c.address && again.split !== c.split);
+
+  // New terms without shutting down: the members get what is there, and the bot keeps its gas.
+  await rpc("anvil_dealERC20", again.address, ADDR.usdc, hex(8_000_000n));
+  await rpc("anvil_dealERC20", bot.address, ADDR.usdc, hex(1_000_000n));
+  const changed = { ...next, mode: "live" as const, costs: { ...next.costs, hostingWallet: null } };
+  await assert.rejects(ensureContract(changed, [node], bot, () => {}), /costs are fixed/);
+  await assert.rejects(ensureContract({ ...changed, replace: c.split }, [node], bot, () => {}), /costs are fixed/, "names an older one");
+  const [bot0, eve0] = [await monOf(bot.address), await usdcOf(eve)];
+  const swap = { ...changed, replace: again.split };
+  const third = await ensureContract(swap, [node], bot, console.log);
+  assert.ok("address" in third && third.split && third.address !== again.address && third.split !== again.split);
+  const paid = (await usdcOf(eve)) - eve0;
+  assert.ok(paid > 1_990_000n && paid <= 2_000_000n, `a quarter of $8, less a little hosting: ${paid}`);
+  assert.equal(await usdcOf(again.address), 0n);
+  assert.equal(await usdcOf(bot.address), 1_000_000n);
+  assert.ok(bot0 - (await monOf(bot.address)) < parseEther("5"), "only gas was spent");
+  assert.deepEqual(await ensureContract(swap, [node], bot, () => assert.fail("must not deploy twice")), third);
 });
 
 test("puts the read-only helpers on chain once, and gets the same answers from them", async () => {

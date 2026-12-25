@@ -31,8 +31,10 @@ export interface Share {
 export interface Costs {
   /** The bot's wallet is filled back up to this much MON. */
   gasTargetMon: number;
-  /** Paid to the owner, whose card pays the hosting bill. */
+  /** Paid to whoever pays the hosting bill. */
   hostingUsdMonth: number;
+  /** null: the owner. */
+  hostingWallet: Address | null;
 }
 
 export interface Settings {
@@ -62,6 +64,8 @@ export interface Settings {
   key: Hex | null;
   /** Any new value here restarts a bot that stopped itself. */
   resume: string | null;
+  /** The profit-sharing contract to replace with one on the terms now set. Does nothing once that is done. */
+  replace: Address | null;
   /** Turns on the Telegram panel. From @BotFather. */
   telegramToken: string | null;
   /** True when files written to `dataDir` survive a restart. */
@@ -127,11 +131,19 @@ export function loadSettings(env: Env): Settings {
   if (telegramToken && !/^\d+:[\w-]{30,}$/.test(telegramToken)) throw new Error("KUROI_TELEGRAM_TOKEN does not look like a token from @BotFather");
 
   const minBalanceMon = positive(env, "KUROI_MIN_BALANCE_MON", 10);
-  const costs = { gasTargetMon: positive(env, "KUROI_GAS_TARGET_MON", 300, true), hostingUsdMonth: positive(env, "KUROI_HOSTING_USD_MONTH", 15, true) };
+  const hostingWallet = env.KUROI_HOSTING_WALLET?.trim() || null;
+  if (hostingWallet && (!isAddress(hostingWallet) || BigInt(hostingWallet) === 0n)) throw new Error("KUROI_HOSTING_WALLET is not a valid address");
+  const costs: Costs = {
+    hostingWallet: hostingWallet ? getAddress(hostingWallet) : null,
+    gasTargetMon: positive(env, "KUROI_GAS_TARGET_MON", 300, true), hostingUsdMonth: positive(env, "KUROI_HOSTING_USD_MONTH", 15, true),
+  };
   // Above this the money would be meant for something else. The refill is also what a stolen key could draw each day.
   if (costs.gasTargetMon > 100_000 || (costs.gasTargetMon > 0 && costs.gasTargetMon < 3 * minBalanceMon))
     throw new Error("KUROI_GAS_TARGET_MON must be 0, or between three times KUROI_MIN_BALANCE_MON and 100000");
   if (costs.hostingUsdMonth > 1000) throw new Error("KUROI_HOSTING_USD_MONTH is in dollars a month and cannot be above 1000");
+
+  const replace = env.KUROI_REPLACE?.trim() || null;
+  if (replace && !isAddress(replace)) throw new Error("KUROI_REPLACE must be the address of the contract that shares the profit now");
 
   const volume = env.RAILWAY_VOLUME_MOUNT_PATH;
   return {
@@ -160,6 +172,7 @@ export function loadSettings(env: Env): Settings {
     payoutMinUsd: positive(env, "KUROI_PAYOUT_MIN_USD", 1),
     key: key as Hex | null,
     resume: env.KUROI_RESUME || null,
+    replace: replace ? getAddress(replace) : null,
     telegramToken,
     // On Railway everything outside a volume is thrown away at each deploy.
     durable: !env.RAILWAY_ENVIRONMENT_ID || Boolean(volume && (env.KUROI_DATA_DIR || volume).startsWith(volume)),

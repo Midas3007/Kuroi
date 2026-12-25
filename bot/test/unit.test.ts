@@ -79,8 +79,8 @@ test("reads who shares the profit, and refuses anything odd", () => {
 test("costs have defaults and limits, and reach the contract in its own units", () => {
   const me = "0x754704Bc059F8C67012fEd69BC8A327a5aafb603";
   const read = (env: Record<string, string>) => loadSettings({ KUROI_OWNER: me, ...env }).costs;
-  assert.deepEqual(read({}), { gasTargetMon: 300, hostingUsdMonth: 15 });
-  assert.deepEqual(read({ KUROI_GAS_TARGET_MON: "0", KUROI_HOSTING_USD_MONTH: "0" }), { gasTargetMon: 0, hostingUsdMonth: 0 });
+  assert.deepEqual(read({}), { gasTargetMon: 300, hostingUsdMonth: 15, hostingWallet: null });
+  assert.deepEqual(read({ KUROI_GAS_TARGET_MON: "0", KUROI_HOSTING_USD_MONTH: "0" }), { gasTargetMon: 0, hostingUsdMonth: 0, hostingWallet: null });
   assert.throws(() => read({ KUROI_GAS_TARGET_MON: "20" }), /GAS_TARGET/, "it would hardly be above the least the bot keeps");
   assert.throws(() => read({ KUROI_GAS_TARGET_MON: "1000000" }), /GAS_TARGET/);
   assert.throws(() => read({ KUROI_HOSTING_USD_MONTH: "15000000" }), /dollars a month/);
@@ -89,6 +89,11 @@ test("costs have defaults and limits, and reach the contract in its own units", 
   assert.equal(args[1].hostingPerDay, 493_151n);
   assert.equal(args[1].kuroi, ADDR.morpho);
   assert.equal(args[1].host, me);
+  const costs = read({ KUROI_HOSTING_WALLET: ADDR.usdc.toLowerCase() });
+  const other = decodeDeployData({ abi: splitAbi, bytecode: splitInit, data: splitData([{ wallet: me, parts: 100 }], costs, ADDR.morpho, me) });
+  assert.equal(other.args[1].host.toLowerCase(), ADDR.usdc.toLowerCase());
+  assert.throws(() => read({ KUROI_REPLACE: "yes" }), /KUROI_REPLACE must be/);
+  assert.throws(() => read({ KUROI_HOSTING_WALLET: "0x123" }), /HOSTING_WALLET is not a valid/);
 });
 
 test("turns its gas money into MON, but only at a fair price", async () => {

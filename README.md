@@ -6,7 +6,7 @@ Trading bot for Monad with three strategies in one contract, all paid for with b
 - **rfq**: KyberSwap quotes that are better than Kuru or v4
 - **liquidations**: loans on Aave v3 and Morpho Blue that fall below their safety line
 
-**Status: the bot runs on Railway in live mode and waits for its first MON. No contract is deployed yet. Trading is off by default.** What we measured, and how much each strategy can
+**Status: the bot runs on Railway in live mode and trades with its own contracts since 25 December 2026. Trading is off by default.** What we measured, and how much each strategy can
 realistically earn, is in [docs/FINDINGS.md](docs/FINDINGS.md).
 
 | Folder | What it is |
@@ -144,7 +144,8 @@ on in the same minute.
 
 1. **Gas.** The bot's wallet is filled back up to `KUROI_GAS_TARGET_MON` (300). A cut in USDC is swapped to MON by the bot, at no worse than 2%
    below Aave's price. If half the gas is gone in the middle of a busy day, the bot does an extra payout at once.
-2. **Hosting.** `KUROI_HOSTING_USD_MONTH` ($15), by the second, goes to `KUROI_OWNER`, because Railway only takes cards. It comes out of USDC
+2. **Hosting.** `KUROI_HOSTING_USD_MONTH` ($15), by the second, goes to `KUROI_HOSTING_WALLET`, or to
+   `KUROI_OWNER` if that is empty, because Railway only takes cards. It comes out of USDC
    profit. What a poor day cannot cover stays due and is taken from the next profit.
 
 Everything after that is shared. Good to know:
@@ -155,7 +156,8 @@ Everything after that is shared. Good to know:
 - **A member can move their own share** to a new wallet with `changeWallet`. Nobody else can, so a lost wallet keeps its share until the
   shares are set anew.
 - **If one wallet cannot receive a token**, its part is set aside for it to `claim` and the others are paid as usual.
-- **To set new shares or costs**, use `KUROI_MODE=retire`, which pays everyone first. Then change the settings, go live and send the bot MON again.
+- **To set new shares or costs**, change the settings and set `KUROI_REPLACE` to the address of the contract that shares the profit now. The bot
+  pays everyone what is there, keeps its gas, and deploys new contracts for about 1 MON.
 - **People are paid in the tokens that were earned**, mostly USDC and WMON, on Monad. Use wallets whose keys you hold. An exchange's deposit
   address may not credit them.
 - **The first MON** has to come from someone. After that, refills need profit: if the bot earns less than it spends, it runs dry and only watches.

@@ -6,16 +6,16 @@ import type { Costs, Share } from "./settings.ts";
 /**
  * Creates the contract that pays the costs and shares the rest of the profit between wallets.
  * @param kuroi The trading contract, which is deployed right after it.
- * @param host Who pays the hosting bill.
+ * @param owner Gets the money for hosting, unless another wallet is set for it.
  */
-export function splitData(shares: readonly Share[], costs: Costs, kuroi: Address, host: Address): Hex {
+export function splitData(shares: readonly Share[], costs: Costs, kuroi: Address, owner: Address): Hex {
   return encodeDeployData({
     abi: splitAbi,
     bytecode: splitInit,
     args: [
       shares.map((s) => ({ wallet: s.wallet, parts: BigInt(s.parts) })),
       {
-        kuroi, host, usdc: ADDR.usdc, wmon: ADDR.wmon, oracle: ADDR.aaveOracle,
+        kuroi, host: costs.hostingWallet ?? owner, usdc: ADDR.usdc, wmon: ADDR.wmon, oracle: ADDR.aaveOracle,
         gasTarget: BigInt(Math.round(costs.gasTargetMon * 1000)) * 10n ** 15n,
         hostingPerDay: BigInt(Math.round((costs.hostingUsdMonth * 12e6) / 365)),
       },
