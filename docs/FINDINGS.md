@@ -17,6 +17,20 @@ about $0.0078.
 
 The largest gaps went to bots that tipped 50-65% of the profit.
 
+**Update, 25 December: most of these gaps are auctioned off.** Validators that run FastLane sell the first place in their blocks. In
+that auction the winner pays inside its transaction, so its gas price looks tiny and the table above misses what it gave away. We
+looked at every Kuru/v4 arbitrage over 2 cents in 700,000 blocks (about 2.4 days): 86 trades, $26.
+
+| Where it was won | Trades | Gaps | What the winner gave up |
+| - | - | - | - |
+| Through FastLane | 45 | $21.46 | usually 91-108% of the gap when it was over 10 cents |
+| A normal transaction in a block without the auction | 34 | $4.26 | 1-65% |
+| A normal transaction in a block with it | 7 | $0.43 | |
+
+81 of the 86 were open for at least a block, so seeing them was never the problem. A normal transaction only has a chance in the second
+group, and nobody can tell from outside which kind of block comes next. Replayed on the 84 that were visible a block earlier, **every tip
+from 2% to 80% loses money**. So the bot now starts from these win rates and mostly bids no tip at all, at a twentieth of a cent a try.
+
 **Against your own test** ("go ahead only if gaps are still profitable after paying full price for the races we
 would lose"), this route does not pass on one week of samples. The week-long watch can confirm or overturn that.
 
@@ -31,7 +45,8 @@ only when both sides happen in one transaction. A crash day would look very diff
 | Morpho Blue | 279 | $1,820 | $6 |
 
 That is about $500 a day against $14, with 29 Aave liquidations over $100 making up 80% of the Aave total. It is
-lumpy: two days brought in $8,200 of it. The bonus is valued at Aave's oracle price, before the cost of selling the
+lumpy: two days brought in $8,200 of it. FastLane bids are not in the last column: of the 139 worth over $5, 17 were won that way
+($2,617 of $15,434), for $1,662 in bids. The rest were normal transactions. The bonus is valued at Aave's oracle price, before the cost of selling the
 collateral. Euler and Curvance were not measured.
 
 Selling costs less than feared. The bot's planner was run on the block before six real liquidations worth $2,459
@@ -70,9 +85,12 @@ We replayed the minutes before each of the 59 through the same code, showing it 
 
 | Daily budget for tries | In the race for | Of $9,884 bonus | Cost of the tries |
 | - | - | - | - |
-| $1 (default) | 15 of 59 | $2,818 | $6.61 |
-| $2 | 21 of 59 | $3,783 | $8.90 |
-| $5 | 26 of 59 | $4,906 | $14.90 |
+| $1 (default) | 20 of 59 | $3,700 | $5.11 |
+| $2 | 23 of 59 | $3,912 | $7.11 |
+| $5 | 29 of 59 | $5,565 | $11.36 |
+
+That is with access lists, added on 25 December: a transaction that names the storage it will touch needs 40-51% less gas here. Without
+them $1 a day covered 15 of the 59 ($2,818).
 
 Read these with care:
 

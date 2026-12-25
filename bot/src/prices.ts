@@ -13,6 +13,9 @@ const abi = parseAbi([
   "function getSourceOfAsset(address) view returns (address)",
 ]);
 
+/** Start of the addresses where `rehearse` puts copies of price contracts. Nothing real lives there. */
+export const STAND_IN = "0x4b55524f49000000000000";
+
 /** USD value of every token Aave lists, from Aave's own oracle. */
 export class Prices {
   private readonly nodes: Endpoint[];
@@ -21,6 +24,7 @@ export class Prices {
   private decimals: number[] = [];
   /** The contract Aave asks for each token's price. */
   private sources: Address[] = [];
+  private codes: Hex[] = [];
   private readonly perUnit = new Map<string, number>();
 
   constructor(nodes: Endpoint[]) {
@@ -40,6 +44,7 @@ export class Prices {
     const d = await must(this.nodes, this.tokens.map((to) => ({ method: "eth_call", params: [{ to, data }, "latest"] })));
     this.decimals = d.map(Number);
     this.sources = await Promise.all(this.tokens.map((t) => this.read(this.oracle, "getSourceOfAsset", [t])));
+    this.codes = await must(this.nodes, this.sources.map((a) => ({ method: "eth_getCode", params: [a, "latest"] })));
     await this.refresh();
   }
 
@@ -68,6 +73,23 @@ export class Prices {
       const price = BigInt(Math.round(this.perUnit.get(t.toLowerCase())! * 10 ** this.decimals[i]! * 1e8 * factor));
       // Answers every question with the price: PUSH32 price, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN.
       out[this.sources[i]!] = { code: concatHex(["0x7f", numberToHex(price, { size: 32 }), "0x5f5260205ff3"]) };
+    });
+    return out;
+  }
+
+  /**
+   * The same, but each price is first really read and then replaced, so that a trial run costs what the real one will. The
+   * original code runs from a stand-in address, on the storage of the contract it belongs to.
+   */
+  rehearse(tokens: readonly Address[], factor: number): Record<Address, { code: Hex }> {
+    const out = this.pretend(tokens, factor);
+    this.sources.forEach((at, i) => {
+      const answer = out[at]?.code;
+      if (!answer) return;
+      const copy = `${STAND_IN}${i.toString(16).padStart(42 - STAND_IN.length, "0")}` as Address;
+      out[copy] = { code: this.codes[i]! };
+      // Pass the question on to the copy with DELEGATECALL, drop what it says, and answer with the pretended price.
+      out[at] = { code: concatHex(["0x365f5f375f5f365f73", copy, "0x5af450", answer]) };
     });
     return out;
   }

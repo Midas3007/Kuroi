@@ -1,8 +1,10 @@
-import { decodeFunctionResult, encodeFunctionData, getContractAddress, pad, size, type Address, type Hex } from "viem";
+import { decodeFunctionResult, encodeFunctionData, getContractAddress, pad, size, type AccessList, type Address, type Hex } from "viem";
+import { accessList } from "./access.ts";
 import { deployData } from "./contract.ts";
 import { shadowAbi, shadowCode } from "./generated/lens.ts";
 import { hex } from "./market.ts";
 import { encodePlan, type Plan } from "./plan.ts";
+import { STAND_IN } from "./prices.ts";
 import { fastest, type Endpoint } from "./rpc.ts";
 
 const SHADOW: Address = "0x4b55524F490000000000000000000000534841D0";
@@ -20,6 +22,8 @@ export interface Outcome {
   /** What a real transaction needs, including its fixed cost and calldata. */
   gas: bigint;
   reason: Hex;
+  /** Storage to announce in the transaction. `gas` counts on it. */
+  list?: AccessList;
 }
 
 /**
@@ -65,5 +69,28 @@ export class Shadow {
       gas: ((o.gas + 21_000n + BigInt(size(datas[i]!)) * 16n) * 115n) / 100n,
       reason: o.reason,
     }));
+  }
+
+  /**
+   * The same plan with an access list and the lower gas limit that goes with it, for plans made ahead of time. It takes two
+   * questions, one after the other. Returns the plan as it was if a node cannot answer them.
+   * @param pretend Must touch the same storage as the real chain, see `Prices.rehearse`.
+   */
+  async lighten(o: Outcome, block: number, pretend: object = {}): Promise<Outcome> {
+    if (this.init !== "0x") return o;
+    const tx = { from: SHADOW, to: this.taker, data: encodePlan(o.plan, block + 1000) };
+    const state = { ...pretend, ...this.overrides };
+    const patience = { hedgeMs: 400, timeoutMs: 4000 };
+    try {
+      const run = await accessList(this.nodes, tx, patience, state);
+      const list = run.list.filter((x) => !x.address.toLowerCase().startsWith(STAND_IN));
+      // Not the gas used: part of that can be handed back at the end, but the limit has to cover it.
+      const params = [{ ...tx, accessList: list }, "latest", state];
+      const need = BigInt((await fastest(this.nodes, { method: "eth_estimateGas", params }, patience)) as Hex);
+      const gas = (need * 115n) / 100n;
+      return gas < o.gas ? { ...o, gas, list } : o;
+    } catch {
+      return o;
+    }
   }
 }

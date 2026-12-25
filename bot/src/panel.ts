@@ -43,6 +43,8 @@ export interface MoneyView {
   waitingUsd: number | null;
   hostingDueUsd: number | null;
   minUsd: number;
+  /** The bot's own wallet, which only holds gas. */
+  wallet?: Address;
   owner: Address | null;
   /** Percentages. Empty: everything goes to the owner. */
   shares: { wallet: Address; pct: number }[];
@@ -204,6 +206,7 @@ export function moneyPage(v: View, m: MoneyView | null): Screen {
     if (m?.last) lines.push("", `Last payout, ${date(m.last.at)} ${clock(m.last.at)}:`, paidText(m.last));
     else if (m) lines.push("", "No payout yet.");
   }
+  if (m?.wallet) lines.push("", "The bot's wallet, for gas only:", m.wallet);
   if (m && m.shares.length > 0) {
     const on = (w: string) => (m.connected?.includes(w.toLowerCase()) ? " · gets alerts" : "");
     lines.push("", "Shares:", ...m.shares.map((s) => `  ${short(s.wallet)}: ${s.pct.toFixed(2)}%${on(s.wallet)}`));

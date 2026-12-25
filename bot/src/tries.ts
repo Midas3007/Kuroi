@@ -215,9 +215,11 @@ export class Forecaster {
     try {
       const f = FEEDS[this.feeds.indexOf(t.feed)]!;
       const takes = aaveTakes(t.loan.user, await this.book.holdingsOf(t.loan.user)).filter((x) => exits(x.collateral, x.token, 1).length > 0);
-      const moved = this.d.prices.pretend(f.tokens, 1 + t.need + Math.sign(t.need) * 0.0005);
+      const move = 1 + t.need + Math.sign(t.need) * 0.0005;
+      const moved = this.d.prices.pretend(f.tokens, move);
       const usd = (o: Outcome) => this.d.prices.usd(o.plan.token, o.profit) ?? 0;
-      const best = takes.length === 0 ? null : await bestTake(this.d.shadow, takes, block, usd, "latest", moved);
+      const sale = takes.length === 0 ? null : await bestTake(this.d.shadow, takes, block, usd, "latest", moved);
+      const best = sale && (await this.d.shadow.lighten(sale, block, this.d.prices.rehearse(f.tokens, move)));
       done({ plan: best, planAt: block + (best ? REPLAN : REPLAN_WORTHLESS) });
       this.d.ledger.write({ type: "prepared", block, user: t.loan.user, feed: t.feed.name, health: t.loan.health, need: t.need, profitUsd: best && usd(best), gas: best?.gas });
     } catch (e) {

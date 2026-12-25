@@ -18,15 +18,18 @@ export interface Rung {
 }
 
 /**
- * Starting guesses, not measurements: our own results replace them. They follow what the biggest gaps paid
- * on 21-22 December 2026 (50-65% of the gap) and assume a fair auction leaves almost nothing on the table.
+ * Win rates to start from; our own results replace them. Measured on the 84 gaps over 2 cents that rivals took on
+ * 23-25 December 2026 and that were open a block earlier: how often our price would have been ahead of the winner's.
+ * More than half of them went to FastLane, an auction for the top of the block where winners hand over nearly the whole
+ * gap, so no tip reaches those. On average no tip pays for itself either. A bid without one costs a twentieth of a cent, for
+ * the odd gap that nobody else wants.
  */
 export const LADDER: readonly Rung[] = [
-  { share: 0, prior: 0.05 },
-  { share: 0.1, prior: 0.15 },
-  { share: 0.25, prior: 0.27 },
-  { share: 0.5, prior: 0.5 },
-  { share: 0.65, prior: 0.6 },
+  { share: 0, prior: 0.005 },
+  { share: 0.1, prior: 0.07 },
+  { share: 0.25, prior: 0.08 },
+  { share: 0.5, prior: 0.27 },
+  { share: 0.65, prior: 0.32 },
 ];
 
 /**

@@ -142,7 +142,8 @@ test("friends hear what happens, and only the owner what the owner has to do", (
   const [x, y] = ["0x00000000000000000000000000000000000000A1", "0x00000000000000000000000000000000000000b2"] as const;
   const text = paidToYou({ at: 0, gasUsd: 1, hostingUsd: 0, sharedUsd: 10, to: { [x]: 6, [y]: 4 } }, [y]);
   assert.equal(text, "Paid out $10.00 after gas $1.00\nYour share: $4.00, sent to 0x0000…00b2");
-  const { text: page } = render("money", view(), { ...MONEY, connected: [x.toLowerCase()], invite: "https://t.me/b" });
+  const { text: page } = render("money", view(), { ...MONEY, wallet: x, connected: [x.toLowerCase()], invite: "https://t.me/b" });
+  assert.ok(page.includes(`The bot's wallet, for gas only:\n${x}`), "in full, so that it can be copied");
   assert.match(page, /00A1: 40\.00% · gets alerts\n\nFor your friends: open https:\/\/t\.me\/b,/);
 });
 

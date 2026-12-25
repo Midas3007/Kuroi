@@ -119,7 +119,7 @@ const ledger = () => {
 };
 const head = async () => Number(await rpc("eth_blockNumber"));
 
-test("takes the gap, books the profit, then sees it is gone", async () => {
+test("takes the gap, books the profit, takes the smaller one, then sees both are gone", async () => {
   const engine = await Engine.create(deps);
   assert.deepEqual(engine.routeNames, ROUTES.map((x) => x.name));
   const hash = await engine.onSnapshot(snapshot, BASE_FEE);
@@ -136,8 +136,14 @@ test("takes the gap, books the profit, then sees it is gone", async () => {
   assert.ok(Math.abs(deps.safety.snapshot.netUsd - (result.grossUsd - result.feeUsd)) < 1e-9);
   console.log(`gap $${sent.gapUsd.toFixed(3)}, fee $${result.feeUsd.toFixed(3)}, gas limit ${sent.gasLimit}`);
 
+  // The same block had a smaller gap on WETH, which comes next.
+  assert.ok(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE));
+  assert.ok(ledger().some((r) => r.route === "MON" && /revert/.test(r.reason)), "the contract refuses a trade without a profit");
+  await engine.onHead(await head());
+  const next = ledger().at(-1);
+  assert.deepEqual([next.type, next.route, next.won], ["result", "WETH", true]);
+  await rpc("anvil_mine", "0x4");
   assert.equal(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE), null);
-  assert.ok(ledger().some((r) => /revert/.test(r.reason)), "the contract refuses a trade without a profit");
 });
 
 test("a rival gets there first: the trade reverts, the full fee is booked and three in a row make it rest", async () => {
@@ -184,7 +190,7 @@ test("a transaction that never lands is replaced, and nothing else is sent meanw
 
 test("respects the daily loss limit, the fee cap and the MON reserve", async () => {
   // Not even the base fee fits.
-  deps.live = { ...deps.live, dailyLossUsd: 0.0005 };
+  deps.live = { ...deps.live, dailyLossUsd: 0.0002 };
   deps.safety = new Safety(deps.live, join(dir, "s2.json"), join(dir, "STOP"));
   let engine = await Engine.create(deps);
   assert.equal(await engine.onSnapshot(snapshot, BASE_FEE), null);

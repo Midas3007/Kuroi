@@ -1,4 +1,5 @@
-import { decodeFunctionResult, encodeFunctionData, keccak256, toEventSelector, type Address, type Hex, type PrivateKeyAccount } from "viem";
+import { decodeFunctionResult, encodeFunctionData, keccak256, toEventSelector, type AccessList, type Address, type Hex, type PrivateKeyAccount } from "viem";
+import { accessList } from "./access.ts";
 import type { Log } from "./arbs.ts";
 import { chooseBid, LADDER, LIQUIDATION_LADDER, WinRates } from "./bid.ts";
 import { ADDR, CHAIN_ID, ROUTES } from "./config.ts";
@@ -24,8 +25,14 @@ const LIFETIME = 3;
 /** Blocks to wait for a transaction before replacing it, and before replacing the replacement. */
 const STUCK_AFTER = 8;
 const GIVE_UP_AFTER = 60;
-/** Room for the book or pool moving a little between simulation and execution. */
+/** On top of an estimate, for small changes before we land. */
 const GAS_MARGIN_PCT = 108n;
+/**
+ * On top of the gas used with an access list. A nested call only gets 63/64 of what is left, which takes 2%. And when the
+ * book moves first, the trade reads storage that is not on the list, at full price: with a list 5 minutes old it needed up to
+ * 12% more. Room costs little without a tip, and running out loses a trade that was won.
+ */
+const LISTED_MARGIN_PCT = 125n;
 /** Monad's cap on gas spend in flight, once an account already has a transaction in the last 3 blocks. */
 const RESERVE_WEI = 10n * 10n ** 18n;
 const RESERVE_BLOCKS = 3;
@@ -68,6 +75,8 @@ interface Order {
   rung: number;
   block: number;
   data: Hex;
+  /** Storage the transaction will touch, which makes it cheaper. */
+  list?: AccessList;
   gasLimit: bigint;
   /** Charged per gas: base fee and tip together, as far as we know now. */
   priceWei: bigint;
@@ -118,9 +127,8 @@ export interface EngineDeps {
 export class Engine {
   private readonly d: EngineDeps;
   private readonly nonces: Nonces<Sent>;
-  private readonly gas = new Map<string, bigint>();
   private readonly enabled = new Set<number>();
-  /** Why the last opportunity was not sent. */
+  /** Why the last opportunity was not sent, or "" if the last snapshot had none. */
   lastSkip = "";
   /** Lanes with a transaction being prepared. */
   private readonly busy = new Set<Lane>();
@@ -201,7 +209,8 @@ export class Engine {
   /** Call with every fresh snapshot. Returns the transaction hash if one was sent. */
   async onSnapshot(s: Snapshot, baseFeeWei: bigint): Promise<Hex | null> {
     this.baseFee = baseFeeWei;
-    if (this.d.refuse?.("dex") || !this.free("arb")) return null;
+    this.lastSkip = this.d.refuse?.("dex") ?? (this.free("arb") ? "" : "the last trade has not landed yet");
+    if (this.lastSkip) return null;
     const key = (g: { id: number; kuruFirst: boolean }) => `${g.id}:${g.kuruFirst}`;
     const gaps = s.routes
       .flatMap((r, id) => r.sides.map((side, d) => ({ id, kuruFirst: d === 0, side })))
@@ -238,7 +247,7 @@ export class Engine {
     block: number,
     baseFeeWei: bigint,
   ): Promise<Hex | null | "failed" | "small"> {
-    const { live, account, nodes } = this.d;
+    const { live, account } = this.d;
     const route = ROUTES[g.id]!.name;
     const cap = BigInt(Math.floor(live.maxTradeUsd * 1e6));
     const amountIn = g.side.bestIn < cap ? g.side.bestIn : cap;
@@ -246,27 +255,30 @@ export class Engine {
     const data = encodeTrade({ routeId: g.id, kuruFirst: g.kuruFirst, amountIn, minProfit: 1n, deadline: block + LIFETIME });
     const tx = { from: account.address, to: live.contract, data };
 
-    // Receipts show the gas limit, not what was used, so the limit can only be learned by estimating.
-    const gasKey = `${g.id}:${g.kuruFirst}`;
-    let gasLimit = this.gas.get(gasKey);
-    let profit = gasLimit ? await this.simulate({ ...tx, gas: hex(gasLimit) }).catch(() => null) : null;
-    if (profit === null) {
-      // Either the first trade on this route, or the learned limit is now too tight, or the gap is gone.
-      try {
-        const est = await fastest(nodes, { method: "eth_estimateGas", params: [tx] }, { always: this.d.privateNode });
+    // A gap often lasts a single block, so everything still unknown is asked at once.
+    const always = this.d.privateNode;
+    const [run, access] = await Promise.allSettled([this.simulate(tx), accessList(this.d.nodes, tx, { always })]);
+    let gasLimit: bigint;
+    let list: AccessList | undefined;
+    try {
+      if (run.status === "rejected") throw run.reason;
+      if (access.status === "fulfilled") {
+        list = access.value.list;
+        gasLimit = (access.value.gas * LISTED_MARGIN_PCT) / 100n;
+      } else {
+        // Without a list the trade costs twice as much gas, but that can still be worth it.
+        const est = await fastest(this.d.nodes, { method: "eth_estimateGas", params: [tx] }, { always });
         gasLimit = (BigInt(est as Hex) * GAS_MARGIN_PCT) / 100n;
-        profit = await this.simulate({ ...tx, gas: hex(gasLimit) });
-      } catch (e) {
-        const reason = (e as Error).message.slice(0, 160);
-        this.skip(block, route, "simulation failed", { reason });
-        // A slow node says nothing about the gap, and by now it is too late for another one.
-        return /revert|out of gas/i.test(reason) ? "failed" : null;
       }
-      this.gas.set(gasKey, gasLimit);
+    } catch (e) {
+      const reason = (e as Error).message.slice(0, 160);
+      this.skip(block, route, "simulation failed", { reason });
+      // A slow node says nothing about the gap, and by now it is too late for another one.
+      return /revert|out of gas/i.test(reason) ? "failed" : null;
     }
 
-    const gapUsd = Number(profit) / 1e6;
-    const hash = await this.bidAndSend("dex", "arb", route, block, data, gasLimit!, baseFeeWei, gapUsd, LADDER, live.maxFeeUsd);
+    const gapUsd = Number(run.value) / 1e6;
+    const hash = await this.bidAndSend("dex", "arb", route, block, data, gasLimit, baseFeeWei, gapUsd, LADDER, live.maxFeeUsd, list);
     return hash ?? (this.lastSkip === NOT_WORTH_IT ? "small" : null);
   }
 
@@ -294,6 +306,7 @@ export class Engine {
         kind === "rfq" ? "rfq" : "liquidations", lane, kind, block, data, o.gas, baseFeeWei, gapUsd,
         kind === "rfq" ? LADDER : LIQUIDATION_LADDER,
         kind === "rfq" ? live.maxFeeUsd : live.maxLiquidationFeeUsd,
+        o.list,
       );
     } finally {
       this.busy.delete(lane);
@@ -314,7 +327,7 @@ export class Engine {
     }
     // Price updates pay a fixed total per gas. So do we: the tip is whatever the base fee leaves of it.
     return this.send({
-      lane: "try", route: "try", rung: 0, block, data: encodePlan(o.plan, block + LIFETIME), gasLimit: o.gas,
+      lane: "try", route: "try", rung: 0, block, data: encodePlan(o.plan, block + LIFETIME), list: o.list, gasLimit: o.gas,
       priceWei, tipWei: priceWei, maxFeeWei: priceWei, note: { feeUsd: this.usd(costWei) },
     });
   }
@@ -362,7 +375,7 @@ export class Engine {
 
   private async bidAndSend(
     strategy: SwitchName, lane: Lane, route: string, block: number, data: Hex, gasLimit: bigint, baseFeeWei: bigint, gapUsd: number, ladder: typeof LADDER,
-    cap: number,
+    cap: number, list?: AccessList,
   ): Promise<Hex | null> {
     const { live, safety, rates, prices } = this.d;
     const rests = lane === "arb";
@@ -383,14 +396,14 @@ export class Engine {
     const refused = safety.refuse(bid.feeUsd, rests) ?? this.overBudget(gasLimit * priceWei, block);
     if (refused) return this.skip(block, route, refused, { gapUsd, feeUsd: bid.feeUsd });
     return this.send({
-      lane, route, rung: bid.rung, block, data, gasLimit, priceWei, tipWei: bid.tipWei,
+      lane, route, rung: bid.rung, block, data, list, gasLimit, priceWei, tipWei: bid.tipWei,
       // The base fee can climb a little before we land; we are charged base + tip, not this ceiling.
       maxFeeWei: (baseFeeWei * 5n) / 4n + bid.tipWei,
       note: { gapUsd, ...bid },
     });
   }
 
-  /** Runs the exact transaction with its exact gas limit. Returns the profit; throws if it would revert. */
+  /** Runs the transaction. Returns the profit; throws if it would revert. */
   private async simulate(tx: object): Promise<bigint> {
     const r = await fastest(this.d.nodes, { method: "eth_call", params: [tx, "latest"] }, { always: this.d.privateNode });
     return BigInt(r as Hex);
@@ -438,6 +451,7 @@ export class Engine {
       nonce,
       to: o.to ?? this.d.live.contract,
       data: o.data,
+      accessList: o.list,
       gas: o.gasLimit,
       maxPriorityFeePerGas: o.tipWei,
       maxFeePerGas: o.maxFeeWei,

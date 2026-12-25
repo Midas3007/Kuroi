@@ -250,6 +250,7 @@ async function money(): Promise<MoneyView> {
   const parts = cfg.split?.reduce((n, s) => n + s.parts, 0) ?? 0;
   return {
     waitingUsd: moneyRead?.waitingUsd ?? null, hostingDueUsd: moneyRead?.hostingDueUsd ?? null, minUsd: cfg.payoutMinUsd, owner: cfg.owner,
+    ...(wallet && { wallet }),
     shares: cfg.split?.map((s) => ({ wallet: s.wallet, pct: (s.parts / parts) * 100 })) ?? [], last: lastPaid,
   };
 }
@@ -342,7 +343,8 @@ const totals = { blocks: 0, late: 0, missed: 0, gaps: 0, arbs: 0, arbUsd: 0, rea
 const startedAt = Date.now();
 const open = new Map<string, { since: number; best: number }>();
 
-function record(s: Snapshot, head: Head | null, scanMs: number | null): void {
+/** @param unsent Why the bot let the gaps in this block go, if it did. */
+function record(s: Snapshot, head: Head | null, scanMs: number | null, unsent = ""): void {
   totals.blocks++;
   const g = s.routes.flatMap((r, ri) =>
     r.sides.flatMap((x, d) => (x.bestProfit > 0n ? [[ri, d, Number(x.bestIn), Number(x.bestProfit), x.probeBps]] : [])),
@@ -367,7 +369,7 @@ function record(s: Snapshot, head: Head | null, scanMs: number | null): void {
       totals.gaps++;
       today.gap(key, profit! / 1e6, true);
       open.set(key, { since: s.block, best: profit! });
-      log(`gap  ${key}  $${(profit! / 1e6).toFixed(4)} on $${(size! / 1e6).toFixed(0)}  block ${s.block}`);
+      log(`gap  ${key}  $${(profit! / 1e6).toFixed(4)} on $${(size! / 1e6).toFixed(0)}  block ${s.block}${unsent && `  not sent: ${unsent}`}`);
     }
   }
   for (const [key, o] of open) {
@@ -420,11 +422,13 @@ async function scanHead(head: Head): Promise<void> {
   if (hunter && under.loans.length > 0) background("loans", hunter.onUnder(under.loans, head.number));
   if (ROUTES.some((_, i) => !latest[i])) return;
   const snapshot: Snapshot = { block: head.number, timestamp: head.timestamp, routes: ROUTES.map((_, i) => latest[i]!.route) };
+  let unsent = "";
   if (engine && cfg.strategies.has("dex") && head.number === newest) {
     const hash = await engine.onSnapshot(snapshot, head.baseFee);
     if (hash) log(`sent ${hash}`);
+    else unsent = engine.lastSkip;
   }
-  record(snapshot, head, ms);
+  record(snapshot, head, ms, unsent);
 }
 
 /** Returns how long after the block the answer came, or null if no node had one in time. */

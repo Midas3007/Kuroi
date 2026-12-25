@@ -223,8 +223,8 @@ test("gives up on a pair it keeps losing, then looks again once the losses are o
   for (let rung = 0; rung < LADDER.length; rung++) for (let i = 0; i < 60; i++) rates.record("MON", rung, false, now);
   const bid = (r: WinRates) => chooseBid({ ...MARKET, gapUsd: 0.05 }, r, LIMITS);
   assert.ok(rates.rate("MON", 1, now) < 0.02);
-  assert.ok(rates.rate("MON", 1, now + 10 * 86400_000) > 0.12);
-  assert.ok(rates.rate("WETH", 1, now) > 0.12, "other pairs are unaffected");
+  assert.ok(rates.rate("MON", 1, now + 10 * 86400_000) > 0.06);
+  assert.ok(rates.rate("WETH", 1, now) > 0.06, "other pairs are unaffected");
   const fresh = new WinRates();
   for (let rung = 0; rung < LADDER.length; rung++) for (let i = 0; i < 60; i++) fresh.record("MON", rung, false);
   assert.equal(bid(fresh), null);

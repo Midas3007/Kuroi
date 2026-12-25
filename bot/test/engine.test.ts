@@ -26,7 +26,7 @@ const account = privateKeyToAccount(generatePrivateKey());
 
 /** What the pretend chain does. */
 let chain: {
-  sent: { nonce: number; gas: bigint; maxFee: bigint; tip: bigint; to: string; hash: Hex }[];
+  sent: { nonce: number; gas: bigint; maxFee: bigint; tip: bigint; to: string; hash: Hex; list: number }[];
   refuse: boolean;
   landed: Map<Hex, { ok: boolean; block: number }>;
   count: number;
@@ -34,6 +34,10 @@ let chain: {
   slowRoute: number | null;
   /** How many times estimating a payout fails for lack of time before it works. */
   tired: number;
+  /** Whether nodes can make access lists. */
+  lists: boolean;
+  /** Trips to the nodes about trades. */
+  rounds: number;
 };
 let log: any[];
 let landed: Landed[];
@@ -47,7 +51,7 @@ const answer = (method: string, params: any[]): { result?: unknown; error?: { co
     if (chain.refuse) return { error: { code: -1, message: "not today" } };
     const t = parseTransaction(params[0]);
     const hash = keccak256(params[0]);
-    chain.sent.push({ nonce: t.nonce!, gas: t.gas!, maxFee: t.maxFeePerGas!, tip: t.maxPriorityFeePerGas!, to: t.to!, hash });
+    chain.sent.push({ nonce: t.nonce!, gas: t.gas!, maxFee: t.maxFeePerGas!, tip: t.maxPriorityFeePerGas!, to: t.to!, hash, list: "accessList" in t ? (t.accessList?.length ?? 0) : 0 });
     return { result: hash };
   }
   if (method === "eth_getTransactionReceipt") {
@@ -65,9 +69,13 @@ const answer = (method: string, params: any[]): { result?: unknown; error?: { co
   if (data === "0x12345678") return { result: "0x186a0" };
   if (data.startsWith("0xf5000001")) {
     const id = parseInt(data.slice(10, 12), 16);
-    chain.asked.set(id, (chain.asked.get(id) ?? 0) + 1);
+    if (method === "eth_call") chain.asked.set(id, (chain.asked.get(id) ?? 0) + 1);
     if (id === chain.slowRoute) throw new Error("The operation was aborted due to timeout");
+    if (method === "eth_createAccessList" && !chain.lists) return { error: { code: -32601, message: "method not found" } };
+    // Nodes report a failed run of this one inside the answer.
+    if (id === 3 && method === "eth_createAccessList") return { result: { accessList: [], gasUsed: "0x1", error: "execution reverted" } };
     if (id === 3) return { error: { code: 3, message: "execution reverted" } };
+    if (method === "eth_createAccessList") return { result: { accessList: [{ address: CONTRACT, storageKeys: [`0x${"0".repeat(64)}`] }], gasUsed: "0x7a120" } };
     return { result: method === "eth_estimateGas" ? "0xf4240" : `0x${(900_000).toString(16)}` };
   }
   if (data.startsWith("0xf5")) return { result: `0x${(500_000_000).toString(16)}` };
@@ -80,12 +88,20 @@ const answer = (method: string, params: any[]): { result?: unknown; error?: { co
 };
 const node = {
   url: "http://pretend", resting: false, waitMs: 0, stats: { requests: 0, bytes: 0, rests: 0 },
-  batch: async (calls: { method: string; params: any[] }[]) => calls.map((c) => answer(c.method, c.params)),
+  batch: async (calls: { method: string; params: any[] }[]) => {
+    // All that is asked at once is answered together, like one trip to a node.
+    if (calls.some((c) => String(c.params[0]?.data).startsWith("0xf5000001"))) {
+      trip ??= new Promise((ok) => setTimeout(() => { trip = null; chain.rounds++; ok(); }, 1));
+      await trip;
+    }
+    return calls.map((c) => answer(c.method, c.params));
+  },
 } as any;
+let trip: Promise<void> | null = null;
 
 let deps: EngineDeps;
 beforeEach(() => {
-  chain = { sent: [], refuse: false, landed: new Map(), count: 0, asked: new Map(), slowRoute: null, tired: 0 };
+  chain = { sent: [], refuse: false, landed: new Map(), count: 0, asked: new Map(), slowRoute: null, tired: 0, lists: true, rounds: 0 };
   log = [];
   landed = [];
   const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
@@ -118,6 +134,33 @@ test("a gap that never works does not hide the next one, and is asked about ever
   const e2 = await Engine.create(deps);
   for (let b = 1; b <= 100; b++) await e2.onSnapshot(gaps(b, { 3: 2_000_000n }), BASE);
   assert.ok(chain.asked.get(3)! <= 7, `asked ${chain.asked.get(3)} times in 100 blocks`);
+});
+
+test("a gap is checked in one trip, and the access list makes it cheaper", async () => {
+  const e = await Engine.create(deps);
+  assert.ok(await e.onSnapshot(gaps(1, { 0: 900_000n }), BASE));
+  assert.equal(chain.rounds, 1);
+  assert.equal(chain.sent[0]!.gas, 625_000n, "the 500,000 it used and a quarter more");
+  assert.equal(chain.sent[0]!.list, 1);
+});
+
+test("trades without a list when no node can make one", async () => {
+  chain.lists = false;
+  const e = await Engine.create(deps);
+  assert.ok(await e.onSnapshot(gaps(1, { 0: 900_000n }), BASE));
+  assert.equal(chain.sent[0]!.gas, 1_080_000n);
+  assert.equal(chain.sent[0]!.list, 0);
+});
+
+test("says why a gap was let go", async () => {
+  const e = await Engine.create(deps);
+  await e.onSnapshot(gaps(1, { 3: 900_000n }), BASE);
+  assert.equal(e.lastSkip, "simulation failed");
+  await e.onSnapshot(gaps(2, {}), BASE);
+  assert.equal(e.lastSkip, "");
+  assert.ok(await e.onSnapshot(gaps(3, { 0: 900_000n }), BASE));
+  await e.onSnapshot(gaps(4, { 1: 900_000n }), BASE);
+  assert.match(e.lastSkip, /has not landed/);
 });
 
 test("a slow node is not held against the gap", async () => {

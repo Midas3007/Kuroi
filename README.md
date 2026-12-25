@@ -49,7 +49,8 @@ it expects a try to earn more than it costs:
 - **When:** Chainlink's updates on Monad come on a beat, and the bot learns it.
 - **Where to:** the next answer follows the price on exchanges, which the bot reads from Binance's free public feed.
 - **What:** the sale is worked out beforehand, while the loan is still healthy.
-- **How much:** at most `KUROI_DAILY_TRIES_USD` a day ($1), inside the daily loss limit.
+- **How much:** at most `KUROI_DAILY_TRIES_USD` a day ($1), inside the daily loss limit. Each try names the storage it will touch,
+  which nearly halves its gas.
 
 While only watching it does all this on paper, and logs every liquidation anyone makes with whether it would have been in
 the race. To replay it on past ones, run `pnpm liquidations --days 30`, `pnpm liqtiming`, then `pnpm backtest`.
@@ -64,6 +65,8 @@ The bot runs on Monad's free public nodes.
 - **A node that fails twice in a row rests for a minute** and the others take over.
 - **Trades** are sent to every node at once. Arbitrage goes one at a time and each loan goes one at a time, but they never
   wait for each other.
+- **A gap is checked in one step.** Profit, gas and access list are asked for at the same time, because most gaps last one block. The
+  log says why when a gap was not traded.
 - **`MONAD_PRIVATE_URL`** is an optional node with your own key, used only for the last check before a trade and for sending
   it. A free plan is enough. If its plan runs out, the public nodes carry on.
 
