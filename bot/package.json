@@ -8,7 +8,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/unit.test.ts test/engine.test.ts test/tries.test.ts",
+    "test": "node --test test/unit.test.ts test/engine.test.ts test/tries.test.ts test/telegram.test.ts",
     "test:fork": "node --test test/engine.fork.test.ts test/liquidation.fork.test.ts test/payout.fork.test.ts",
     "typecheck": "tsc --noEmit",
     "abi": "node scripts/export-abi.ts",

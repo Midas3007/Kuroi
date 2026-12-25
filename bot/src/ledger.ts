@@ -16,6 +16,8 @@ export class Ledger {
   private readonly mayForget: boolean;
   private today = "";
   private complainedAt = 0;
+  /** Told of every row of type "error". */
+  onError: ((where: string) => void) | null = null;
 
   constructor(dir: string, prefix: string, mayForget = false) {
     mkdirSync(dir, { recursive: true });
@@ -31,6 +33,7 @@ export class Ledger {
   }
 
   write(row: object): void {
+    if (this.onError && "type" in row && row.type === "error" && "where" in row) this.onError(String(row.where));
     const text = JSON.stringify(row, (_, v) => (typeof v === "bigint" ? v.toString() : v)) + "\n";
     const today = day();
     const path = join(this.dir, `${this.prefix}-${today}.jsonl`);

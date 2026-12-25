@@ -158,14 +158,36 @@ Everything after that is shared. Good to know:
   address may not credit them.
 - **The first MON** has to come from someone. After that, refills need profit: if the bot earns less than it spends, it runs dry and only watches.
 
+## Telegram
+
+A panel with the day's result, gas, and a switch for each kind of trade. It works while only watching, too.
+
+1. Talk to [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the token. Use a new bot: two programs cannot share one token.
+2. Put the token in `KUROI_TELEGRAM_TOKEN` in Railway's variables, nowhere else.
+3. The log shows a link. Open it and press Start. Whoever does that first becomes the only person the bot listens to, so do not share it.
+
+- **Switches and Pause** work at once and survive restarts. A trade that was already sent cannot be called back. Watching, and the daily
+  payout with its gas refill, go on during a pause.
+- **Starting again** asks for a second tap. A loss limit that is used up stays used up until 00:00 UTC.
+- **It cannot** send money, or change the shares, the limits or who owns anything. Someone who takes over your Telegram account can switch
+  trading on and off, nothing more.
+- **It writes to you** when it wins, pays out, runs low on gas, stops itself, sees no new blocks or comes back after being offline, and once
+  a day with a summary. It cannot tell you that it is offline while it is: if "Updated" on the panel is old, it is.
+- **For friends:** add the bot to a group and send `/friends` there. The group gets the daily summary and payouts, and has no buttons.
+  `/friends_off` ends it.
+- **To connect another account**, make a new token. The old account is then forgotten.
+
+If Telegram is down, trading carries on and messages wait.
+
 ## Stopping it
 
 **To stop it**, any one of these is enough:
 
+- Tap Pause in Telegram. This stops trades, not payouts.
 - Set `KUROI_MODE=watch`.
 - From the owner wallet, call `setExecutor(address(0))`. The contract refuses every trade, even with a stolen key.
 - It stops itself at the daily loss limit ($2 by default) or if a transaction gets stuck for good, and stays stopped until you
-  set `KUROI_RESUME` to a new value.
+  tap Start again in Telegram or set `KUROI_RESUME` to a new value.
 
 After 12 losing trades in a row arbitrage rests for an hour and then carries on by itself. It also stops trading for as long as it cannot
 save its state, for example because the disk is full.

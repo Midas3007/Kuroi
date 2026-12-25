@@ -24,7 +24,8 @@ import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
 import { LoanBook, type BookState, type Loan } from "../loans.ts";
 import { fetchScales, hex, must } from "../market.ts";
 import { TOKENS } from "../plan.ts";
-import { payOut } from "../payout.ts";
+import { Alerts, daily, paidText, span, type MoneyView, type PaidOut, type View } from "../panel.ts";
+import { holdings, hostingDue, payOut } from "../payout.ts";
 import { Prices } from "../prices.ts";
 import { refuel } from "../refuel.ts";
 import { Endpoint, fastest, host, runAll } from "../rpc.ts";
@@ -32,6 +33,9 @@ import { Safety } from "../safety.ts";
 import { loadSettings } from "../settings.ts";
 import { ensureContract, executorAccount, retire, save } from "../setup.ts";
 import { Shadow } from "../shadow.ts";
+import { SWITCHES, Switches, type SwitchName } from "../switches.ts";
+import { Telegram } from "../telegram.ts";
+import { Today } from "../today.ts";
 import { Forecaster, type TriesState } from "../tries.ts";
 
 const { values } = parseArgs({ options: { minutes: { type: "string" } } });
@@ -54,6 +58,33 @@ const SWEEP = 100;
 const SWEEP_LAG = 10;
 
 mkdirSync(cfg.dataDir, { recursive: true });
+const switches = new Switches(join(cfg.dataDir, "switches.json"));
+const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
+const today = new Today(join(cfg.dataDir, "today.json"));
+const alerts = new Alerts();
+const telegram = cfg.telegramToken === null ? null : new Telegram({
+  token: cfg.telegramToken, path: join(cfg.dataDir, "telegram.json"), log,
+  controls: {
+    view, money,
+    set: (name, on) => {
+      switches.set(name, on);
+      log(`telegram: ${name} switched ${on ? "on" : "off"}`);
+      return switches.saved;
+    },
+    pause: () => {
+      switches.pause(true);
+      log("telegram: trading paused");
+      return switches.saved;
+    },
+    start: () => {
+      if (safety.snapshot.halted) safety.startAgain();
+      switches.pause(false);
+      log("telegram: trading started again");
+      return switches.saved;
+    },
+  },
+});
+
 if (cfg.mode === "retire") {
   for (;;) {
     try {
@@ -65,6 +96,7 @@ if (cfg.mode === "retire") {
     }
   }
   log("retired. Set KUROI_MODE=watch or remove the service");
+  await telegram?.sayAndWait("Kuroi has shut down for good. All profit and its leftover MON have been paid out. The panel no longer works.");
   // Stay up, so the host does not restart us in a loop.
   await new Promise((ok) => {
     process.once("SIGTERM", ok);
@@ -88,11 +120,15 @@ function keep(path: string, text: string): void {
   }
 }
 
+const trades = new Ledger(cfg.dataDir, "trades");
+for (const l of [ledger, trades]) l.onError = (where) => today.error(where);
 let engine: Engine | null = null;
 let contract: `0x${string}` | null = null;
 let split: `0x${string}` | null = null;
 let wallet: `0x${string}` | null = null;
 let starting = false;
+/** Set while the bot needs MON before it can deploy. */
+let waitingFor: string | null = null;
 /** Deploys the contract if there is none yet, then starts trading. Called again each minute until it works. */
 async function goLive(): Promise<void> {
   if (engine || starting) return;
@@ -100,15 +136,21 @@ async function goLive(): Promise<void> {
   try {
     const account = executorAccount(cfg);
     const c = await ensureContract(cfg, nodes, account, log);
-    if ("waiting" in c) return log(`WAITING FOR MONEY: ${c.waiting}. Watching meanwhile`);
-    const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
+    if ("waiting" in c) {
+      waitingFor = c.waiting;
+      return log(`WAITING FOR MONEY: ${c.waiting}. Watching meanwhile`);
+    }
+    waitingFor = null;
     if (cfg.resume && safety.resume(cfg.resume)) log("resumed by KUROI_RESUME");
     engine = await Engine.create({
       live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, sendNodes, privateNode, prices, safety, rates,
-      ledger: new Ledger(cfg.dataDir, "trades"),
+      ledger: trades,
+      refuse: (kind) => switches.refuse(kind),
       saveRates: (r) => keep(ratesPath, JSON.stringify(r)),
       onLanded: (r) => {
         if (r.lane === "try") forecaster?.onLanded(r.blocksWaited);
+        today.landed(r);
+        if (r.won && r.lane !== "payout") alerts.won(r.route, r.grossUsd - r.feeUsd);
       },
     });
     contract = c.address;
@@ -116,7 +158,7 @@ async function goLive(): Promise<void> {
     wallet = account.address;
     desk.shadow = new Shadow(nodes, c.address);
     log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, profit ${c.split ? `shared between ${cfg.split!.length} wallets by ${c.split}` : "to the owner"} once a day, daily loss limit $${cfg.limits.dailyLossUsd}`);
-    if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Set KUROI_RESUME to any new value to start again`);
+    if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Start it again from Telegram, or set KUROI_RESUME to any new value`);
   } finally {
     starting = false;
   }
@@ -130,6 +172,13 @@ if (cfg.mode === "live") keep(payoutPath, JSON.stringify({ day: paidDay }));
 let paying = false;
 let lastRefill = 0;
 let payTries = 0;
+const lastPaidPath = join(cfg.dataDir, "last-payout.json");
+let lastPaid: PaidOut | null = null;
+try {
+  if (existsSync(lastPaidPath)) lastPaid = JSON.parse(readFileSync(lastPaidPath, "utf8"));
+} catch {
+  // Only shown to people.
+}
 /**
  * Once a day, soon after midnight UTC, or as soon as the bot is back if it was down then. Never while a trade is in flight.
  * Also when half the gas is gone: a busy day can use a tank in hours, and that is the worst time to run dry.
@@ -143,10 +192,18 @@ async function payDay(): Promise<void> {
   paying = true;
   try {
     const e = engine;
+    const sum: PaidOut = { at: Date.now(), gasUsd: 0, hostingUsd: 0, sharedUsd: 0, to: {} };
     const fine = await payOut({
+      sum, owner: cfg.owner!,
       nodes, contract, split, tokens: Object.values(TOKENS), minUsd: cfg.payoutMinUsd, usd: (t, x) => prices.usd(t, x),
       run: (to, data) => e.errand(to, data), log,
     });
+    if (sum.sharedUsd + sum.gasUsd + sum.hostingUsd > 0) {
+      lastPaid = sum;
+      keep(lastPaidPath, JSON.stringify(sum));
+      telegram?.say(paidText(sum), { group: true, silent: true });
+    }
+    if (!fine) today.error("payout");
     if (split && wallet) await refuel({ nodes, kyber: desk.kyber, wallet, usd: (t, x) => prices.usd(t, x), run: (to, data) => e.errand(to, data), log });
     if (day === paidDay) return;
     // Whatever keeps failing waits for tomorrow, still safe in the contracts.
@@ -159,7 +216,71 @@ async function payDay(): Promise<void> {
   }
 }
 
+/** Everything the panel shows, as it is right now. */
+function view(): View {
+  tally();
+  const s = safety.snapshot;
+  const stop = safety.stopped();
+  const shown = SWITCHES.filter((x) => (x === "tries" ? cfg.strategies.has("liquidations") && cfg.limits.dailyTriesUsd > 0 : cfg.strategies.has(x)));
+  const live = cfg.mode === "live";
+  return {
+    now: Date.now(), live, blockAt, halted: live ? s.halted : null, blocked: live && stop !== s.halted ? stop : null,
+    restUntil: s.restUntil ?? 0, waitingFor, ready: engine !== null, paused: switches.paused,
+    switches: Object.fromEntries(shown.map((x) => [x, switches.on(x)])) as Partial<Record<SwitchName, boolean>>,
+    mon: engine?.mon ?? null, minMon: cfg.limits.minBalanceMon, gasTarget: split ? cfg.costs.gasTargetMon || null : null,
+    lossUsed: Math.max(0, cfg.limits.dailyLossUsd - safety.leftUsd()), lossLimit: cfg.limits.dailyLossUsd, today: today.state,
+  };
+}
+
+let moneyRead: { at: number; waitingUsd: number | null; hostingDueUsd: number | null } | null = null;
+async function money(): Promise<MoneyView> {
+  if (contract && (!moneyRead || Date.now() - moneyRead.at > 30_000)) {
+    const [held, due] = await Promise.allSettled([
+      holdings({ nodes: slow, contract, split, tokens: Object.values(TOKENS) }), split ? hostingDue(slow, split) : Promise.resolve(null),
+    ]);
+    moneyRead = {
+      at: Date.now(),
+      waitingUsd: held.status === "fulfilled" ? held.value.reduce((n, h) => n + (prices.usd(h.token, h.here + h.kuru + h.waiting) ?? 0), 0) : null,
+      hostingDueUsd: due.status === "fulfilled" ? due.value : null,
+    };
+  }
+  const parts = cfg.split?.reduce((n, s) => n + s.parts, 0) ?? 0;
+  return {
+    waitingUsd: moneyRead?.waitingUsd ?? null, hostingDueUsd: moneyRead?.hostingDueUsd ?? null, minUsd: cfg.payoutMinUsd, owner: cfg.owner,
+    shares: cfg.split?.map((s) => ({ wallet: s.wallet, pct: (s.parts / parts) * 100 })) ?? [], last: lastPaid,
+  };
+}
+
+/** Brings the day's numbers up to date with the totals kept elsewhere. */
+function tally(): void {
+  today.follow("blocks", totals.blocks);
+  today.follow("rivals", totals.arbs);
+  today.follow("rivalUsd", totals.arbUsd);
+  if (hunter) today.follow("loans", hunter.totals.seen);
+  if (forecaster) today.follow("tries", engine ? forecaster.totals.sent : forecaster.totals.tries);
+  if (rfq) today.follow("quotes", rfq.totals.checks);
+}
+
+/** Every few seconds, on its own clock, so that it also notices when blocks stop. */
+function lookAround(): void {
+  tally();
+  const done = today.roll();
+  if (done) telegram?.say(daily(done, cfg.mode === "live"), { group: true, silent: true });
+  for (const text of alerts.check(view())) telegram?.say(text);
+}
+
+function keepToday(): void {
+  tally();
+  try {
+    today.save();
+  } catch {
+    today.error("save");
+  }
+}
+
 let newest = 0;
+/** When the last block arrived. */
+let blockAt: number | null = null;
 let baseFee = 0n;
 const paper = { day: "", usd: 0 };
 const desk: Desk = {
@@ -169,6 +290,7 @@ const desk: Desk = {
   head: () => newest,
   fire: async (kind, o, prepared) => (engine ? engine.onOutcome(kind, o, newest, baseFee, prepared) : null),
   blind: async (o, priceWei) => {
+    if (switches.refuse("tries")) return "refused";
     if (engine) return (await engine.onForecast(o, newest, priceWei)) ?? "refused";
     // Only watching. The same budget applies, or the log would promise more than the bot could do.
     const usd = (Number(o.gas * priceWei) / 1e18) * prices.monUsd;
@@ -230,9 +352,12 @@ function record(s: Snapshot, head: Head | null, scanMs: number | null): void {
     const key = `${ROUTES[ri!]!.name} ${d === 0 ? "kuru>v4" : "v4>kuru"}`;
     seen.add(key);
     const o = open.get(key);
-    if (o) o.best = Math.max(o.best, profit!);
-    else {
+    if (o) {
+      o.best = Math.max(o.best, profit!);
+      today.gap(key, profit! / 1e6, false);
+    } else {
       totals.gaps++;
+      today.gap(key, profit! / 1e6, true);
       open.set(key, { since: s.block, best: profit! });
       log(`gap  ${key}  $${(profit! / 1e6).toFixed(4)} on $${(size! / 1e6).toFixed(0)}  block ${s.block}`);
     }
@@ -409,6 +534,7 @@ async function startLoans(block: number): Promise<void> {
 
 const feed = new HeadRace(cfg.ws, (head) => {
   newest = head.number;
+  blockAt = Date.now();
   baseFee = head.baseFee;
   // After a restart, also look up who traded while we were away.
   swept ||= last > 0 ? Math.max(last, head.number - MAX_CATCH_UP) : head.number - SWEEP_LAG - 1;
@@ -425,10 +551,11 @@ const feed = new HeadRace(cfg.ws, (head) => {
   if (!started) {
     started = true;
     background("loans", startLoans(head.number));
-    if (rfq) background("rfq", rfq.run());
+    if (rfq) background("rfq", rfq.run(() => switches.on("rfq")));
   }
   if (head.number % SWEEP === 0) {
     keep(statePath, String(last));
+    keepToday();
     if (forecaster) keep(triesPath, JSON.stringify(forecaster));
     background("sweep", sweep(head.number - SWEEP_LAG));
     background("price", prices.refresh());
@@ -484,8 +611,12 @@ function summary(): void {
 }
 
 const every = setInterval(summary, 10 * 60_000);
+const looking = setInterval(lookAround, 5000);
 function stop(): void {
   clearInterval(every);
+  clearInterval(looking);
+  telegram?.stop();
+  keepToday();
   feed.stop();
   exchange.stop();
   rfq?.stop();
@@ -503,5 +634,10 @@ process.on("SIGTERM", stop);
 if (values.minutes) setTimeout(stop, Number(values.minutes) * 60_000);
 
 log(`${ROUTES.length} routes, ${cfg.ws.length} block feeds (${cfg.ws.map(host).join(", ")})`);
-if (cfg.mode === "live") await goLive().catch((e) => log(`setup: ${String(e).slice(0, 200)}`));
+/** Away for less than this is a normal restart. */
+const AWAY_MS = 300_000;
+const away = today.state.seen > 0 ? Date.now() - today.state.seen : 0;
+if (away > AWAY_MS) telegram?.say(`Kuroi is back. It was offline for ${span(away)}.`);
+if (cfg.mode === "live") await background("setup", goLive());
 feed.start();
+void telegram?.run();

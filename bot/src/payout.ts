@@ -4,6 +4,7 @@ import { ADDR } from "./config.ts";
 import { kuroiAbi, splitAbi } from "./generated/kuroi.ts";
 import { must } from "./market.ts";
 import { TOKENS } from "./plan.ts";
+import type { PaidOut } from "./panel.ts";
 import type { Endpoint } from "./rpc.ts";
 
 const reads = parseAbi([
@@ -30,13 +31,14 @@ export interface Payout {
   /** Sends one transaction and waits for it. null when it failed. */
   run: (to: Address, data: Hex) => Promise<{ logs: Log[] } | null>;
   log: (s: string) => void;
+  /** What has been paid is added here as it happens. */
+  sum?: PaidOut;
+  /** Gets everything when the profit is not shared. */
+  owner?: Address;
 }
 
-/**
- * Sends the profit out of the trading contract and, when it is shared, on to every member. Each step can be repeated:
- * whatever a failure leaves behind, in either contract, is found and sent by the next payout. Returns whether all went well.
- */
-export async function payOut(p: Payout): Promise<boolean> {
+/** What waits in the contracts, for each token. */
+export async function holdings(p: Pick<Payout, "nodes" | "contract" | "split" | "tokens">): Promise<{ token: Address; here: bigint; kuru: bigint; waiting: bigint }[]> {
   const view = (to: Address, functionName: string, args: unknown[]) => ({
     method: "eth_call", params: [{ to, data: encodeFunctionData({ abi: reads, functionName, args } as never) }, "latest"],
   });
@@ -55,6 +57,24 @@ export async function payOut(p: Payout): Promise<boolean> {
     ...(id > 0 ? [view(ADDR.accountCore, "getBalance", [id, ADDR.usdc])] : []),
   ])).map(num);
   const onKuru = id > 0 ? found.at(-1)! : 0n;
+  return p.tokens.map((token, i) => ({
+    token, here: found[i]!, kuru: token === ADDR.usdc ? onKuru : 0n, waiting: split ? found[n + i]! - found[2 * n + i]! : 0n,
+  }));
+}
+
+/** USDC the splitter owes for hosting, in dollars. */
+export async function hostingDue(nodes: Endpoint[], split: Address): Promise<number> {
+  const [r] = await must(nodes, [{ method: "eth_call", params: [{ to: split, data: encodeFunctionData({ abi: splitAbi, functionName: "hostingDue" }) }, "latest"] }]);
+  return Number(BigInt(r)) / 1e6;
+}
+
+/**
+ * Sends the profit out of the trading contract and, when it is shared, on to every member. Each step can be repeated:
+ * whatever a failure leaves behind, in either contract, is found and sent by the next payout. Returns whether all went well.
+ */
+export async function payOut(p: Payout): Promise<boolean> {
+  const { contract, split } = p;
+  const all = await holdings(p);
 
   let failed = 0;
   const step = async (to: Address, data: Hex, what: string) => {
@@ -68,10 +88,7 @@ export async function payOut(p: Payout): Promise<boolean> {
   // MON and WMON refill the gas without a swap, so they go first. The rest of the gas and the hosting come out of USDC.
   const first: Address[] = [ADDR.native, ADDR.wmon, ADDR.usdc];
   const rank = (t: Address) => (first.includes(t) ? first.indexOf(t) : first.length);
-  for (const [i, token] of [...p.tokens.entries()].sort(([, a], [, b]) => rank(a) - rank(b))) {
-    const here = found[i]!;
-    const kuru = token === ADDR.usdc ? onKuru : 0n;
-    const waiting = split ? found[n + i]! - found[2 * n + i]! : 0n;
+  for (const { token, here, kuru, waiting } of all.sort((a, b) => rank(a.token) - rank(b.token))) {
     const total = here + kuru + waiting;
     // Rounding leaves up to one unit per member behind, which is not worth a transaction.
     if (total <= 50n) continue;
@@ -85,8 +102,18 @@ export async function payOut(p: Payout): Promise<boolean> {
       const usd = p.usd(token, x);
       return usd === null ? "" : ` ($${usd.toFixed(2)})`;
     };
+    const { sum } = p;
+    const pay = (to: Address, x: bigint) => {
+      if (!sum) return;
+      const usd = p.usd(token, x) ?? 0;
+      sum.sharedUsd += usd;
+      sum.to[to] = (sum.to[to] ?? 0) + usd;
+    };
     if (!split) {
-      if (failed === before) p.log(`PAID ${name}${worth(total)} to the owner`);
+      if (failed === before) {
+        p.log(`PAID ${name}${worth(total)} to the owner`);
+        if (p.owner) pay(p.owner, total);
+      }
       continue;
     }
     if (!arrived) continue;
@@ -96,10 +123,17 @@ export async function payOut(p: Payout): Promise<boolean> {
     let shared = 0n;
     let wallets = 0;
     for (const e of events) {
-      if (e.eventName === "GasPaid") p.log(`COSTS gas: ${name}${worth(e.args.amount)}`);
-      if (e.eventName === "HostingPaid") p.log(`COSTS hosting: ${name}${worth(e.args.amount)}`);
+      if (e.eventName === "GasPaid") {
+        p.log(`COSTS gas: ${name}${worth(e.args.amount)}`);
+        if (sum) sum.gasUsd += p.usd(token, e.args.amount) ?? 0;
+      }
+      if (e.eventName === "HostingPaid") {
+        p.log(`COSTS hosting: ${name}${worth(e.args.amount)}`);
+        if (sum) sum.hostingUsd += p.usd(token, e.args.amount) ?? 0;
+      }
       if (e.eventName === "SetAside") p.log(`payout: ${e.args.wallet} could not receive ${name}. Its share waits in ${split}, and that wallet can claim it`);
       if (e.eventName !== "Paid") continue;
+      pay(e.args.wallet, e.args.amount);
       shared += e.args.amount;
       wallets++;
     }

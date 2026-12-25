@@ -148,5 +148,5 @@ Limits worth knowing:
 - It sends roughly 150-200 GB a month in quiet markets, down from 660 GB before that. Expect more on busy days.
 - Aave liquidations of tokens with no pool in the bot's table are skipped. Morpho ones fall back to KyberSwap.
 
-Not built: Telegram status or alerts, several trading wallets. Not done: a testnet run. Kuru's testnet has
+Not built: several trading wallets. Not done: a testnet run. Kuru's testnet has
 different addresses, and we have not checked for matching v4 pools, Aave or Morpho there.

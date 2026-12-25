@@ -56,7 +56,8 @@ export class Safety {
     return this.state;
   }
 
-  private stopped(): string | null {
+  /** What keeps every trade back until a person does something, or null. */
+  stopped(): string | null {
     if (this.state.halted) return this.state.halted;
     if (existsSync(this.stopFile)) return "stop file present";
     if (this.unsaved) this.save();
@@ -115,6 +116,14 @@ export class Safety {
     this.state.resumed = token;
     this.save();
     return true;
+  }
+
+  /** The same, for a person who is there to decide. Today's losses still count, so a limit that is used up stays used up. */
+  startAgain(): void {
+    this.state.halted = null;
+    this.state.failsInARow = 0;
+    this.state.restUntil = 0;
+    this.save();
   }
 
   halt(reason: string): void {

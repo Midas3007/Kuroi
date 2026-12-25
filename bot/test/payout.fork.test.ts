@@ -14,7 +14,8 @@ import { Engine } from "../src/engine.ts";
 import { Ledger } from "../src/ledger.ts";
 import { decodeScan, LENS_OVERRIDE, scanCall } from "../src/lens.ts";
 import { hex, must } from "../src/market.ts";
-import { payOut } from "../src/payout.ts";
+import type { PaidOut } from "../src/panel.ts";
+import { holdings, hostingDue, payOut } from "../src/payout.ts";
 import { Endpoint, type RpcCall, type RpcResult } from "../src/rpc.ts";
 import { Safety } from "../src/safety.ts";
 import { loadSettings } from "../src/settings.ts";
@@ -95,10 +96,11 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   await rpc("evm_mine");
   const start = await Promise.all([me, ana, ben, bot.address].map(usdcOf));
   const lines = [] as string[];
+  const sum: PaidOut = { at: 0, gasUsd: 0, hostingUsd: 0, sharedUsd: 0, to: {} };
   // Blocks keep coming while a payout waits for its transactions.
   const beat = setInterval(() => void head().then((b) => engine.onHead(b, BASE_FEE)).catch(() => {}), 100);
   const pay = (minUsd: number) => payOut({
-    nodes: [node], contract: c.address, split: c.split, tokens: [ADDR.usdc, ADDR.wmon, ADDR.native], minUsd,
+    nodes: [node], contract: c.address, split: c.split, tokens: [ADDR.usdc, ADDR.wmon, ADDR.native], minUsd, sum,
     usd: (t, x) => (t === ADDR.usdc ? Number(x) / 1e6 : null), run: (to, data) => engine.errand(to, data),
     log: (s) => {
       lines.push(s);
@@ -119,6 +121,11 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   // Hosting runs by the second, and the owner gets it, so allow for the minute or so the test itself takes.
   assert.ok(Math.abs(Number(got[0]! * 10n - total * 4n)) < 20_000 && got[1] === got[2], got.join(" "));
   assert.equal(await usdcOf(c.address), 0n);
+  // What Telegram reports is what the wallets got.
+  const usd = (x: bigint) => Number(x) / 1e6;
+  assert.ok(Math.abs(sum.gasUsd - usd(gas)) < 1e-6 && Math.abs(sum.sharedUsd + sum.hostingUsd - usd(total)) < 1e-5, JSON.stringify(sum));
+  assert.equal(sum.to[getAddress(ana)], usd(got[1]!));
+  assert.equal(Object.keys(sum.to).length, 3);
   lines.length = 0;
   assert.equal(await pay(0), true);
   assert.equal(lines.length, 0, "nothing left, so nothing is sent");
@@ -127,6 +134,11 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   // Kuru is empty by now: it refuses withdrawals while its price feed is old, and time does not move a frozen fork's feeds.
   await rpc("evm_increaseTime", 86_400);
   await rpc("anvil_dealERC20", c.address, ADDR.usdc, hex(10_000_000n));
+  await rpc("evm_mine"); // reads see the time of the last block
+  const due = await hostingDue([node], c.split);
+  assert.ok(due > 0.49 && due < 0.5, `about a day of $15 a month, got ${due}`);
+  const held = await holdings({ nodes: [node], contract: c.address, split: c.split, tokens: [ADDR.native, ADDR.usdc] });
+  assert.equal(held[1]!.here, 10_000_000n);
   const [m0, a0] = [await usdcOf(me), await usdcOf(ana)];
   lines.length = 0;
   assert.equal(await pay(1), true, lines.join("\n"));

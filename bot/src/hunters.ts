@@ -196,9 +196,14 @@ export class RfqHunter {
     this.stopped = true;
   }
 
-  async run(): Promise<void> {
+  /** @param wanted While this says no, nothing is asked. */
+  async run(wanted: () => boolean = () => true): Promise<void> {
     const jobs = this.sizes.flatMap((size) => RFQ_ROUTES.flatMap((r) => [true, false].map((quoteFirst) => ({ r, quoteFirst, size }))));
     for (let i = 0; !this.stopped; i = (i + 1) % jobs.length) {
+      if (!wanted()) {
+        await new Promise((ok) => setTimeout(ok, 1000));
+        continue;
+      }
       const job = jobs[i]!;
       try {
         await this.check(job.r, job.quoteFirst, job.size);

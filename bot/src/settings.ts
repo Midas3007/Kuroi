@@ -62,6 +62,8 @@ export interface Settings {
   key: Hex | null;
   /** Any new value here restarts a bot that stopped itself. */
   resume: string | null;
+  /** Turns on the Telegram panel. From @BotFather. */
+  telegramToken: string | null;
   /** True when files written to `dataDir` survive a restart. */
   durable: boolean;
 }
@@ -121,6 +123,9 @@ export function loadSettings(env: Env): Settings {
   // The address holds a key, so the message must not repeat it.
   if (privateNode && !/^https:\/\//.test(privateNode)) throw new Error("MONAD_PRIVATE_URL must start with https://");
 
+  const telegramToken = env.KUROI_TELEGRAM_TOKEN?.trim() || null;
+  if (telegramToken && !/^\d+:[\w-]{30,}$/.test(telegramToken)) throw new Error("KUROI_TELEGRAM_TOKEN does not look like a token from @BotFather");
+
   const minBalanceMon = positive(env, "KUROI_MIN_BALANCE_MON", 10);
   const costs = { gasTargetMon: positive(env, "KUROI_GAS_TARGET_MON", 300, true), hostingUsdMonth: positive(env, "KUROI_HOSTING_USD_MONTH", 15, true) };
   // Above this the money would be meant for something else. The refill is also what a stolen key could draw each day.
@@ -155,6 +160,7 @@ export function loadSettings(env: Env): Settings {
     payoutMinUsd: positive(env, "KUROI_PAYOUT_MIN_USD", 1),
     key: key as Hex | null,
     resume: env.KUROI_RESUME || null,
+    telegramToken,
     // On Railway everything outside a volume is thrown away at each deploy.
     durable: !env.RAILWAY_ENVIRONMENT_ID || Boolean(volume && (env.KUROI_DATA_DIR || volume).startsWith(volume)),
   };

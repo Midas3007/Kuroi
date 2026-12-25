@@ -16,6 +16,7 @@ import { Safety } from "../src/safety.ts";
 import { ensureContract } from "../src/setup.ts";
 import { loadSettings } from "../src/settings.ts";
 import type { Outcome } from "../src/shadow.ts";
+import { Switches } from "../src/switches.ts";
 
 const GWEI = 10n ** 9n;
 const BASE = 100n * GWEI;
@@ -233,7 +234,7 @@ test("a payout runs beside trades with its own nonce, and says when it was repla
   await e.onHead(11, BASE);
   assert.equal((await paid)?.status, "0x1");
   assert.ok(e.idle);
-  assert.equal(landed.length, 1, "only the liquidation counts as a trade");
+  assert.deepEqual(landed.map((l) => l.lane).sort(), ["payout", "trade"], "only the liquidation counts as a trade");
   assert.equal(log.filter((r) => r.type === "payout" && r.won).length, 1);
 
   await e.onHead(20, BASE); // clear of the liquidation's large fee, which counts towards the 10 MON for a while
@@ -253,4 +254,48 @@ test("a payout runs beside trades with its own nonce, and says when it was repla
   chain.refuse = false;
   assert.equal(await e.errand(TO, "0x12345678"), null, "a stopped bot sends nothing");
   assert.equal(chain.sent.length, 4);
+});
+
+test("a switch holds back its own kind of trade only, a pause holds back all of them, and payouts go on", async () => {
+  const s = new Switches(join(mkdtempSync(join(tmpdir(), "kuroi-")), "switches.json"));
+  const e = await Engine.create({ ...deps, refuse: (k) => s.refuse(k) });
+  await e.onHead(100, BASE);
+  s.set("dex", false);
+  assert.equal(await e.onSnapshot(gaps(100, { 0: 900_000n }), BASE), null);
+  assert.equal(chain.asked.size, 0, "not even checked");
+  assert.ok(await e.onOutcome("aave", loan("1"), 100, BASE));
+  s.set("liquidations", false);
+  assert.equal(await e.onOutcome("aave", loan("2"), 100, BASE), null);
+  assert.equal(await e.onOutcome("morpho", loan("3"), 100, BASE, true), null);
+  assert.equal(await e.onForecast(loan("4"), 100, BASE), null);
+  s.set("liquidations", true);
+  s.pause(true);
+  for (const kind of ["aave", "rfq"] as const) assert.equal(await e.onOutcome(kind, loan("5"), 100, BASE), null);
+  assert.equal(await e.onForecast(loan("6"), 100, BASE), null);
+  assert.equal(chain.sent.length, 1);
+
+  const paid = e.errand(TO, "0x12345678");
+  while (chain.sent.length < 2) await new Promise((ok) => setTimeout(ok, 5));
+  assert.equal(chain.sent[1]!.to, TO);
+  for (const t of chain.sent) chain.landed.set(t.hash, { ok: true, block: 101 });
+  chain.count = 2;
+  await e.onHead(101, BASE);
+  assert.ok(await paid);
+  assert.deepEqual(landed.map((l) => l.lane).sort(), ["payout", "trade"]);
+});
+
+test("a pause also stops a trade that is being checked at that moment", async () => {
+  const s = new Switches(join(mkdtempSync(join(tmpdir(), "kuroi-")), "switches.json"));
+  // The pause comes with the answer to the last check, right before the trade would leave.
+  const late = { ...node, batch: async (calls: { method: string; params: any[] }[]) => {
+    if (calls.some((c) => c.method === "eth_call" && c.params[0].data.startsWith("0xf5"))) s.pause(true);
+    return node.batch(calls);
+  } };
+  const e = await Engine.create({ ...deps, nodes: [late], refuse: (k) => s.refuse(k) });
+  await e.onHead(100, BASE);
+  assert.equal(await e.onSnapshot(gaps(100, { 0: 900_000n }), BASE), null);
+  s.pause(false);
+  assert.equal(await e.onOutcome("aave", loan("1"), 100, BASE), null);
+  assert.equal(chain.sent.length, 0);
+  assert.equal(log.filter((r) => r.type === "skip" && r.why === "paused").length, 2);
 });

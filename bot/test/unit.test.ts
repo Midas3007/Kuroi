@@ -325,6 +325,29 @@ test("a stopped bot resumes once per new token, not on every restart", () => {
   assert.equal(open().resume("b"), true);
 });
 
+test("a person can start a stopped bot again, but not get a used-up loss limit back", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kuroi-"));
+  const make = () => new Safety({ dailyLossUsd: 2, dailyTriesUsd: 1, maxFailsInARow: 5 }, join(dir, "s.json"), join(dir, "STOP"));
+  const s = make();
+  s.record(-2.1, false);
+  assert.match(s.refuse(0.01)!, /daily loss limit reached/);
+  assert.equal(s.resume("a"), true);
+  s.halt("nonce 5 stuck");
+  s.startAgain();
+  assert.equal(s.stopped(), null);
+  assert.match(s.refuse(0.01)!, /would pass the daily loss limit/);
+  // KUROI_RESUME=a is still in the settings, and must not clear the next stop by itself.
+  s.halt("nonce 6 stuck");
+  assert.equal(make().resume("a"), false);
+  assert.match(make().refuse(0)!, /nonce 6/);
+});
+
+test("the Telegram token is checked without repeating it", () => {
+  const bad = "123456:short";
+  assert.throws(() => loadSettings({ KUROI_TELEGRAM_TOKEN: bad }), (e: Error) => /BotFather/.test(e.message) && !e.message.includes(bad));
+  assert.equal(loadSettings({}).telegramToken, null);
+});
+
 test("trading is off by default and never starts without an owner", () => {
   const owner = "0x00000000000000000000000000000000000000A1";
   assert.equal(loadSettings({}).mode, "watch");

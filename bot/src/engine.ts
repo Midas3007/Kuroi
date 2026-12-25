@@ -13,6 +13,7 @@ import { fastest, RpcRefused, type Endpoint } from "./rpc.ts";
 import type { Safety } from "./safety.ts";
 import type { LiveSettings } from "./settings.ts";
 import type { Outcome } from "./shadow.ts";
+import type { SwitchName } from "./switches.ts";
 import { encodeTrade } from "./trade.ts";
 
 const abi = kuroiAbi;
@@ -87,7 +88,8 @@ interface Receipt {
 }
 
 export interface Landed {
-  lane: "trade" | "try";
+  lane: "trade" | "try" | "payout";
+  route: string;
   won: boolean;
   blocksWaited: number;
   grossUsd: number;
@@ -107,6 +109,8 @@ export interface EngineDeps {
   rates: WinRates;
   saveRates: (r: WinRates) => void;
   onLanded?: (r: Landed) => void;
+  /** Why a person does not want this kind of trade now, or null. Asked again right before each one is sent. */
+  refuse?: (kind: SwitchName) => string | null;
   chainId?: number;
 }
 
@@ -197,7 +201,7 @@ export class Engine {
   /** Call with every fresh snapshot. Returns the transaction hash if one was sent. */
   async onSnapshot(s: Snapshot, baseFeeWei: bigint): Promise<Hex | null> {
     this.baseFee = baseFeeWei;
-    if (!this.free("arb")) return null;
+    if (this.d.refuse?.("dex") || !this.free("arb")) return null;
     const key = (g: { id: number; kuruFirst: boolean }) => `${g.id}:${g.kuruFirst}`;
     const gaps = s.routes
       .flatMap((r, id) => r.sides.map((side, d) => ({ id, kuruFirst: d === 0, side })))
@@ -262,7 +266,7 @@ export class Engine {
     }
 
     const gapUsd = Number(profit) / 1e6;
-    const hash = await this.bidAndSend("arb", route, block, data, gasLimit!, baseFeeWei, gapUsd, LADDER, live.maxFeeUsd);
+    const hash = await this.bidAndSend("dex", "arb", route, block, data, gasLimit!, baseFeeWei, gapUsd, LADDER, live.maxFeeUsd);
     return hash ?? (this.lastSkip === NOT_WORTH_IT ? "small" : null);
   }
 
@@ -274,7 +278,7 @@ export class Engine {
   async onOutcome(kind: "aave" | "morpho" | "rfq", o: Outcome, block: number, baseFeeWei: bigint, prepared = false): Promise<Hex | null> {
     this.baseFee = baseFeeWei;
     const lane: Lane = kind === "rfq" || o.plan.body.kind === "swap" ? "arb" : `loan:${o.plan.body.user.toLowerCase()}`;
-    if (!this.free(lane)) return null;
+    if (this.d.refuse?.(kind === "rfq" ? "rfq" : "liquidations") || !this.free(lane)) return null;
     this.busy.add(lane);
     try {
       const { live, account, prices } = this.d;
@@ -287,7 +291,7 @@ export class Engine {
       const gapUsd = prices.usd(o.plan.token, profit);
       if (gapUsd === null) return this.skip(block, kind, "no price for the profit token");
       return await this.bidAndSend(
-        lane, kind, block, data, o.gas, baseFeeWei, gapUsd,
+        kind === "rfq" ? "rfq" : "liquidations", lane, kind, block, data, o.gas, baseFeeWei, gapUsd,
         kind === "rfq" ? LADDER : LIQUIDATION_LADDER,
         kind === "rfq" ? live.maxFeeUsd : live.maxLiquidationFeeUsd,
       );
@@ -303,7 +307,7 @@ export class Engine {
   async onForecast(o: Outcome, block: number, priceWei: bigint): Promise<Hex | null> {
     if ([...this.nonces.pending.values()].filter((p) => p.lane === "try").length >= MAX_TRIES_IN_FLIGHT) return null;
     const costWei = o.gas * priceWei;
-    const refused = this.d.safety.refuseTry(this.usd(costWei)) ?? this.overBudget(costWei, block);
+    const refused = this.d.refuse?.("tries") ?? this.d.safety.refuseTry(this.usd(costWei)) ?? this.overBudget(costWei, block);
     if (refused) {
       this.lastSkip = refused;
       return null;
@@ -357,7 +361,7 @@ export class Engine {
   }
 
   private async bidAndSend(
-    lane: Lane, route: string, block: number, data: Hex, gasLimit: bigint, baseFeeWei: bigint, gapUsd: number, ladder: typeof LADDER,
+    strategy: SwitchName, lane: Lane, route: string, block: number, data: Hex, gasLimit: bigint, baseFeeWei: bigint, gapUsd: number, ladder: typeof LADDER,
     cap: number,
   ): Promise<Hex | null> {
     const { live, safety, rates, prices } = this.d;
@@ -367,7 +371,8 @@ export class Engine {
     const room = rests || this.alone(block) ? Infinity : this.usd(RESERVE_WEI - this.inFlight(block));
     // The limit is shared by every strategy, so one bid can use at most what is left of it.
     const limits = { maxFeeUsd: Math.min(cap, spare, safety.leftUsd(), room), minExpectedUsd: live.minExpectedUsd };
-    const refusedAnyway = safety.refuse(0, rests);
+    // Nothing is awaited from here to the send, so a pause can only miss a transaction that has already left.
+    const refusedAnyway = this.d.refuse?.(strategy) ?? safety.refuse(0, rests);
     if (refusedAnyway) return this.skip(block, route, refusedAnyway, { gapUsd });
     const minFeeUsd = this.usd(gasLimit * baseFeeWei);
     if (minFeeUsd > spare) return this.skip(block, route, "MON balance too low", { gapUsd });
@@ -525,6 +530,7 @@ export class Engine {
     if (p.lane === "payout") {
       this.d.safety.record(-feeUsd, won, false);
       this.d.ledger.write({ type: "payout", hash: r.transactionHash, won, feeUsd, block: Number(r.blockNumber) });
+      this.d.onLanded?.({ lane: "payout", route: p.route, won, blocksWaited: Number(r.blockNumber) - p.sentBlock, grossUsd: 0, feeUsd });
       return p.done?.(won ? r : null);
     }
     if (p.lane === "try" && !won) this.d.safety.recordTry(feeUsd);
@@ -538,7 +544,7 @@ export class Engine {
       type: "result", route: p.route, hash: r.transactionHash, won, grossUsd, feeUsd,
       block: Number(r.blockNumber), index: Number(r.transactionIndex), blocksWaited,
     });
-    this.d.onLanded?.({ lane: p.lane === "try" ? "try" : "trade", won, blocksWaited, grossUsd, feeUsd });
+    this.d.onLanded?.({ lane: p.lane === "try" ? "try" : "trade", route: p.route, won, blocksWaited, grossUsd, feeUsd });
   }
 
   private async chase(p: Sent, block: number, landed: boolean): Promise<void> {
