@@ -24,7 +24,7 @@ import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
 import { LoanBook, type BookState, type Loan } from "../loans.ts";
 import { fetchScales, hex, must } from "../market.ts";
 import { TOKENS } from "../plan.ts";
-import { Alerts, daily, paidText, span, type MoneyView, type PaidOut, type View } from "../panel.ts";
+import { Alerts, daily, paidText, paidToYou, span, type MoneyView, type PaidOut, type View } from "../panel.ts";
 import { holdings, hostingDue, payOut } from "../payout.ts";
 import { Prices } from "../prices.ts";
 import { refuel } from "../refuel.ts";
@@ -64,6 +64,7 @@ const today = new Today(join(cfg.dataDir, "today.json"));
 const alerts = new Alerts();
 const telegram = cfg.telegramToken === null ? null : new Telegram({
   token: cfg.telegramToken, path: join(cfg.dataDir, "telegram.json"), log,
+  members: (cfg.split ?? []).map((s) => s.wallet).filter((w) => w !== cfg.owner),
   controls: {
     view, money,
     set: (name, on) => {
@@ -203,7 +204,7 @@ async function payDay(): Promise<void> {
     if (sum.sharedUsd + sum.gasUsd + sum.hostingUsd > 0) {
       lastPaid = sum;
       keep(lastPaidPath, JSON.stringify(sum));
-      telegram?.say(paidText(sum), { group: true, silent: true });
+      telegram?.say(paidText(sum), { group: true, silent: true, members: (mine) => paidToYou(sum, mine) });
     }
     if (!fine) today.error("payout");
     if (split && wallet) await refuel({ nodes, kyber: desk.kyber, wallet, usd: (t, x) => prices.usd(t, x), run: (to, data) => e.errand(to, data), log });
@@ -267,8 +268,8 @@ function tally(): void {
 function lookAround(): void {
   tally();
   const done = today.roll();
-  if (done) telegram?.say(daily(done, cfg.mode === "live"), { group: true, silent: true });
-  for (const text of alerts.check(view())) telegram?.say(text);
+  if (done) telegram?.say(daily(done, cfg.mode === "live"), { group: true, silent: true, members: true });
+  for (const a of alerts.check(view())) telegram?.say(a.text, { members: a.members });
 }
 
 function keepToday(): void {
@@ -594,7 +595,7 @@ function summary(): void {
   log(`  read ${totals.reads} times: ${(totals.routeReads / Math.max(1, totals.blocks)).toFixed(1)} of ${ROUTES.length} pairs a block, loans in ${totals.loanReads} blocks`);
   const all = [...new Set([...nodes, ...slow, ...historyNodes, ...eventNodes, ...sendNodes])];
   const bytes = all.reduce((t, n) => t + n.stats.bytes, 0);
-  const rests = all.filter((n) => n.stats.rests > 0).map((n) => `${host(n.url)} ${n.stats.rests}`);
+  const rests = all.filter((n) => n.stats.rests > 0).map((n) => `${host(n.url)} ${n.stats.rests} (${n.stats.why})`);
   const perMonth = (bytes / (Date.now() - startedAt)) * 2.592;
   log(`  nodes: ${(bytes / 1e6).toFixed(1)} MB sent, about ${perMonth.toFixed(0)} GB a month at this rate; rested ${rests.join(", ") || "none"}` +
     (privateNode ? `; private node asked ${privateNode.stats.requests} times${privateNode.resting ? ", resting now" : ""}` : ""));
@@ -645,7 +646,7 @@ log(`${ROUTES.length} routes, ${cfg.ws.length} block feeds (${cfg.ws.map(host).j
 /** Away for less than this is a normal restart. */
 const AWAY_MS = 300_000;
 const away = today.state.seen > 0 ? Date.now() - today.state.seen : 0;
-if (away > AWAY_MS) telegram?.say(`Kuroi is back. It was offline for ${span(away)}.`);
+if (away > AWAY_MS) telegram?.say(`Kuroi is back. It was offline for ${span(away)}.`, { members: true });
 if (cfg.mode === "live") await background("setup", goLive());
 feed.start();
 void telegram?.run();

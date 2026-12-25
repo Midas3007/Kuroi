@@ -175,7 +175,10 @@ A panel with the day's result, gas, and a switch for each kind of trade. It work
   trading on and off, nothing more.
 - **It writes to you** when it wins, pays out, runs low on gas, stops itself, sees no new blocks or comes back after being offline, and once
   a day with a summary. It cannot tell you that it is offline while it is: if "Updated" on the panel is old, it is.
-- **For friends:** add the bot to a group and send `/friends` there. The group gets the daily summary and payouts, and has no buttons.
+- **For each friend in `KUROI_SPLIT`:** they open the bot's link (shown under Money), press Start and send their wallet address. If it is one
+  of the wallets, they get wins, payouts with their own share, the daily summary, and word when the bot stops or is back. They get no
+  buttons, and `/stop` ends it. You are told who signed up. Addresses are public, so if it is not them, tap Remove.
+- **For a group:** add the bot and send `/friends` there. The group gets the daily summary and payouts, and has no buttons.
   `/friends_off` ends it.
 - **To connect another account**, make a new token. The old account is then forgotten.
 

@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { Alerts, daily, money, paidText, render, type MoneyView, type View } from "../src/panel.ts";
+import { Alerts, daily, money, paidText, paidToYou, render, type MoneyView, type View } from "../src/panel.ts";
 import { Switches } from "../src/switches.ts";
 import { Telegram } from "../src/telegram.ts";
 import { Today } from "../src/today.ts";
@@ -102,7 +102,7 @@ test("every page fits in a Telegram message", () => {
 });
 
 test("alerts come once, and wins are bundled", () => {
-  const a = new Alerts();
+  const a = { all: new Alerts(), won: (r: string, usd: number) => a.all.won(r, usd), check: (v: View) => a.all.check(v).map((x) => x.text) };
   assert.deepEqual(a.check(view()), []);
   assert.match(a.check(view({ halted: "daily loss limit reached" }))[0]!, /stopped itself: daily loss limit reached/);
   assert.deepEqual(a.check(view({ halted: "daily loss limit reached" })), []);
@@ -125,6 +125,25 @@ test("alerts come once, and wins are bundled", () => {
   a.won("aave", 1);
   assert.deepEqual(a.check(view({ now: NOW + 60_000, blockAt: NOW + 60_000 })), []);
   assert.deepEqual(a.check(view({ now: NOW + 600_000, blockAt: NOW + 600_000 })), ["2 wins, $1.50 after gas"]);
+});
+
+test("friends hear what happens, and only the owner what the owner has to do", () => {
+  const members = (o: Partial<View>) => new Alerts().check(view(o))[0]!.members;
+  assert.equal(members({ mon: 25 }), false);
+  assert.equal(members({ ready: false, waitingFor: "0xabc needs 16 MON" }), false);
+  assert.equal(members({ blockAt: NOW - 200_000 }), true);
+  const stopped = members({ halted: "daily loss limit reached" });
+  assert.match(String(stopped), /stopped itself: daily loss limit reached\. Its owner/);
+  assert.doesNotMatch(String(stopped), /tap/i);
+  const a = new Alerts();
+  a.won("MON", 1);
+  assert.equal(a.check(view())[0]!.members, true);
+
+  const [x, y] = ["0x00000000000000000000000000000000000000A1", "0x00000000000000000000000000000000000000b2"] as const;
+  const text = paidToYou({ at: 0, gasUsd: 1, hostingUsd: 0, sharedUsd: 10, to: { [x]: 6, [y]: 4 } }, [y]);
+  assert.equal(text, "Paid out $10.00 after gas $1.00\nYour share: $4.00, sent to 0x0000…00b2");
+  const { text: page } = render("money", view(), { ...MONEY, connected: [x.toLowerCase()], invite: "https://t.me/b" });
+  assert.match(page, /00A1: 40\.00% · gets alerts\n\nFor your friends: open https:\/\/t\.me\/b,/);
 });
 
 test("switches survive a restart, and a broken file means paused", () => {
@@ -182,7 +201,7 @@ interface Call {
   body: any;
 }
 
-async function pretend(t: TestContext) {
+async function pretend(t: TestContext, members: string[] = []) {
   const calls: Call[] = [];
   const queue: object[] = [];
   const fail: { method: string; reply: object; times: number }[] = [];
@@ -217,7 +236,7 @@ async function pretend(t: TestContext) {
   const bots: Telegram[] = [];
   const start = () => {
     const bot = new Telegram({
-      token: TOKEN, path, log: (s) => log.push(s), api: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, retryMs: 20,
+      token: TOKEN, path, members, log: (s) => log.push(s), api: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, retryMs: 20,
       controls: {
         view: () => v, money: async () => MONEY,
         set: (name, on) => {
@@ -258,7 +277,7 @@ async function pretend(t: TestContext) {
     queue.push({ update_id: ++update, ...x });
     await until("the update is read", () => queue.length === 0);
   };
-  const write = (from: number, text: string, chat: object = { id: from, type: "private" }) => give({ message: { message_id: ++ids, from: { id: from }, chat, text } });
+  const write = (from: number, text: string, chat: object = { id: from, type: "private" }) => give({ message: { message_id: ++ids, from: { id: from, username: `user${from}` }, chat, text } });
   const tap = (from: number, data: string, message = panel()) =>
     give({ callback_query: { id: String(++ids), from: { id: from }, data, message: { message_id: message, chat: { id: ME, type: "private" } } } });
   const saved = () => JSON.parse(readFileSync(path, "utf8"));
@@ -399,6 +418,91 @@ test("the friends group reads along, and only the owner can add it", async (t) =
   bot.say("three");
   await p.until("the owner hears of it", () => p.calls.some((c) => /can no longer be reached/.test(c.body.text ?? "")));
   assert.equal(p.saved().group, null);
+});
+
+const ANA = "0xafd46e3549CC63d7a240D6177D056857679e6F99";
+const BEN = "0x752481f35bB1D44d786c7B4dbe40dB4a4266f96f";
+/** What one chat was sent. */
+const heard = (p: { calls: Call[] }, chat: number) => p.calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === chat).map((c) => c.body.text as string);
+
+test("a friend sends their address, gets the news and their own share, and can control nothing", async (t) => {
+  const p = await pretend(t, [ANA, BEN]);
+  const first = p.start();
+  await p.until("the link", () => p.log.some((l) => l.includes("?start=")));
+  await p.write(STRANGER, ANA);
+  assert.deepEqual(heard(p, STRANGER), [], "the owner comes first");
+  await p.connect();
+
+  await p.write(STRANGER, "/start");
+  assert.match(heard(p, STRANGER).at(-1)!, /Send me your Monad wallet address[^]*Never send anyone a private key/);
+  await p.write(STRANGER, ANA.replace(/[a-f](?=[^a-f]*$)/i, (x) => (x === x.toLowerCase() ? x.toUpperCase() : x.toLowerCase())));
+  assert.match(heard(p, STRANGER).at(-1)!, /typing error/);
+  await p.write(STRANGER, "0x00000000000000000000000000000000000000b2");
+  assert.match(heard(p, STRANGER).at(-1)!, /not one of the wallets/);
+  await p.write(STRANGER, `it is ${ANA.toLowerCase()}, thanks`);
+  assert.match(heard(p, STRANGER).at(-1)!, /^Connected to 0xafd4…6f99/);
+  assert.deepEqual(p.saved().members, { [ANA.toLowerCase()]: STRANGER });
+  assert.match(heard(p, ME).at(-1)!, /^@user2002 now gets alerts as 0xafd4…6f99/);
+
+  await p.write(3003, ANA);
+  assert.match(heard(p, 3003).at(-1)!, /already connected to another account/);
+  const n = heard(p, 3003).length;
+
+  for (const x of ["/pause", "/menu", "dex:off"]) await p.write(STRANGER, x);
+  await p.tap(STRANGER, "pause");
+  await p.tap(STRANGER, `drop:${ME}`);
+  assert.deepEqual(p.did, []);
+  assert.match(heard(p, STRANGER).at(-1)!, /only its owner can control it/);
+  assert.ok(p.calls.every((c) => c.body.chat_id !== STRANGER || c.body.reply_markup === undefined), "they never get a button");
+
+  first.stop();
+  const bot = p.start();
+  await p.until("the second start", () => p.log.filter((l) => l.includes("connected as")).length === 1);
+  bot.say("for all", { members: true });
+  bot.say("yours", { members: (w) => `theirs ${w.join()}` });
+  bot.say("for the owner");
+  await p.until("all are told", () => heard(p, ME).includes("for the owner"));
+  assert.deepEqual(heard(p, STRANGER).slice(-2), ["for all", `theirs ${ANA.toLowerCase()}`]);
+  assert.equal(heard(p, 3003).length, n);
+
+  await p.write(STRANGER, "/stop");
+  assert.deepEqual(p.saved().members, {});
+  bot.say("later", { members: true });
+  await p.until("the owner is told", () => heard(p, ME).includes("later"));
+  assert.ok(!heard(p, STRANGER).includes("later"));
+});
+
+test("the owner can remove someone, a blocked bot is noticed, and strangers cannot flood it", async (t) => {
+  const p = await pretend(t, [ANA, BEN]);
+  const bot = p.start();
+  await p.connect();
+  const panel = p.panel();
+  await p.write(STRANGER, ANA);
+  const drop = p.last("sendMessage").reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(drop, `drop:${STRANGER}`);
+  await p.tap(ME, drop, 555);
+  assert.deepEqual([p.saved().members, p.saved().removed, p.saved().panel], [{}, [STRANGER], panel]);
+  const n = heard(p, STRANGER).length;
+  await p.write(STRANGER, ANA);
+  assert.equal(heard(p, STRANGER).length, n, "no answer any more");
+  await p.write(3003, ANA);
+  assert.equal(p.saved().members[ANA.toLowerCase()], 3003, "the real one can take the place");
+  await p.tap(ME, `back:${STRANGER}`, 555);
+  await p.write(STRANGER, BEN);
+  assert.equal(p.saved().members[BEN.toLowerCase()], STRANGER);
+
+  p.fail.push({ method: "sendMessage", times: 1, reply: { error_code: 403, description: "Forbidden: bot was blocked by the user" } });
+  (bot as any).waiting.push({ to: 3003, text: "gone", silent: false });
+  void (bot as any).flush();
+  await p.until("the owner hears of it", () => heard(p, ME).some((x) => /0xafd4…6f99 has blocked the bot/.test(x)));
+  assert.deepEqual(Object.keys(p.saved().members), [BEN.toLowerCase()]);
+
+  await p.write(4004, `my key ${"ab".repeat(32)}`);
+  assert.equal(p.last("deleteMessage").chat_id, 4004);
+  assert.match(heard(p, 4004).at(-1)!, /looks like a private key/);
+  assert.ok(!p.log.join().includes("abab"));
+  for (let i = 0; i < 15; i++) await p.write(5005, "hello");
+  assert.equal(heard(p, 5005).length, 10);
 });
 
 test("messages wait while Telegram is down, and problems with the token are explained without showing it", async (t) => {

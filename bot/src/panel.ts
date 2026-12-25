@@ -46,6 +46,9 @@ export interface MoneyView {
   owner: Address | null;
   /** Percentages. Empty: everything goes to the owner. */
   shares: { wallet: Address; pct: number }[];
+  /** Wallets whose holder gets messages, and the link that others can open for that. */
+  connected?: readonly string[];
+  invite?: string;
   last: PaidOut | null;
 }
 
@@ -76,7 +79,7 @@ export const money = (x: number) => {
 const signed = (x: number) => (x > 0 ? `+${money(x)}` : money(x));
 const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`;
 const date = (t: number | string) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
-const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+export const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 const many = (n: number, one: string, more = `${one}s`) => `${n.toLocaleString("en-US")} ${n === 1 ? one : more}`;
 export const span = (ms: number) => {
   const min = Math.round(ms / 60_000);
@@ -182,6 +185,12 @@ export function paidText(p: PaidOut): string {
   ].join("\n");
 }
 
+/** For one of the friends: the total, and what went to their own wallet. */
+export function paidToYou(p: PaidOut, wallets: readonly string[]): string {
+  const mine = Object.entries(p.to).reduce((n, [w, usd]) => n + (wallets.includes(w.toLowerCase()) ? usd : 0), 0);
+  return `${paidText({ ...p, to: {} })}\nYour share: ${money(mine)}, sent to ${wallets.map(short).join(" and ")}`;
+}
+
 export function moneyPage(v: View, m: MoneyView | null): Screen {
   const lines = ["MONEY", ""];
   if (!v.live) lines.push("Watching only, so no money is in play.");
@@ -195,8 +204,11 @@ export function moneyPage(v: View, m: MoneyView | null): Screen {
     if (m?.last) lines.push("", `Last payout, ${date(m.last.at)} ${clock(m.last.at)}:`, paidText(m.last));
     else if (m) lines.push("", "No payout yet.");
   }
-  if (m && m.shares.length > 0) lines.push("", "Shares:", ...m.shares.map((s) => `  ${short(s.wallet)}: ${s.pct.toFixed(2)}%`));
-  else if (m?.owner) lines.push("", `Everything goes to ${short(m.owner)}`);
+  if (m && m.shares.length > 0) {
+    const on = (w: string) => (m.connected?.includes(w.toLowerCase()) ? " · gets alerts" : "");
+    lines.push("", "Shares:", ...m.shares.map((s) => `  ${short(s.wallet)}: ${s.pct.toFixed(2)}%${on(s.wallet)}`));
+    if (m.invite) lines.push("", `For your friends: open ${m.invite}, press Start and send their wallet address. They get alerts and cannot control anything.`);
+  } else if (m?.owner) lines.push("", `Everything goes to ${short(m.owner)}`);
   return { text: lines.join("\n"), buttons: [BACK] };
 }
 
@@ -247,6 +259,7 @@ const HELP = [
   "No button here can send money, change the shares or raise the loss limit.", "",
   "/menu brings this panel to the bottom of the chat",
   "/pause stops trading",
+  "Friends who share the profit can get alerts too. The link for them is under Money.", "",
   "/friends, sent in a group, posts the daily summary and payouts there. /friends_off ends it", "",
   "If \"Updated\" on the first page is more than a few minutes old, the bot is offline.",
 ].join("\n");
@@ -274,6 +287,12 @@ export function render(page: Page, v: View, m: MoneyView | null, code = ""): Scr
 
 const WINS_EVERY_MS = 600_000;
 
+export interface Alert {
+  text: string;
+  /** Whether the friends get it too, or what they get instead. What only the owner can act on is for the owner. */
+  members: boolean | string;
+}
+
 /** Decides what is worth a message. A loss is not: losing often is normal here, and the daily summary has them. */
 export class Alerts {
   private halted: string | null = null;
@@ -289,29 +308,30 @@ export class Alerts {
   }
 
   /** Call often. Returns the messages to send now, each only once. */
-  check(v: View): string[] {
-    const out: string[] = [];
-    if (v.halted && v.halted !== this.halted) out.push(`Kuroi stopped itself: ${v.halted}. Nothing is traded until you tap Start again.`);
+  check(v: View): Alert[] {
+    const out: Alert[] = [];
+    const say = (text: string, members: boolean | string = true) => out.push({ text, members });
+    if (v.halted && v.halted !== this.halted) say(`Kuroi stopped itself: ${v.halted}. Nothing is traded until you tap Start again.`, `Kuroi stopped itself: ${v.halted}. Its owner has been told.`);
     this.halted = v.halted;
-    if (v.blocked && v.blocked !== this.blocked) out.push(`Kuroi is not trading: ${v.blocked}.`);
+    if (v.blocked && v.blocked !== this.blocked) say(`Kuroi is not trading: ${v.blocked}.`, "Kuroi is not trading right now. Its owner has been told.");
     this.blocked = v.blocked;
 
-    if (blind(v) && !this.blind) out.push(`Kuroi has seen no new block since ${clock(v.blockAt!)}, so it cannot trade. It keeps trying.`);
-    if (!blind(v) && this.blind) out.push("Kuroi sees new blocks again.");
+    if (blind(v) && !this.blind) say(`Kuroi has seen no new block since ${clock(v.blockAt!)}, so it cannot trade. It keeps trying.`);
+    if (!blind(v) && this.blind) say("Kuroi sees new blocks again.");
     this.blind = blind(v);
 
-    if (lowGas(v) && !this.low) out.push(`Kuroi is low on gas: ${gas(v)} left. It stops trading at ${v.minMon}.`);
+    if (lowGas(v) && !this.low) say(`Kuroi is low on gas: ${gas(v)} left. It stops trading at ${v.minMon}.`, false);
     // Not at the same number, or a balance around it would send a message with every trade.
     if (lowGas(v) || (v.mon !== null && v.mon > 2 * LOW * v.minMon)) this.low = lowGas(v);
 
-    if (v.waitingFor && !this.waiting) out.push(`Kuroi is ready to go live and needs MON: ${v.waitingFor}.`);
-    if (v.ready && this.waiting) out.push("Kuroi is live. Its contract is deployed and trading has started.");
+    if (v.waitingFor && !this.waiting) say(`Kuroi is ready to go live and needs MON: ${v.waitingFor}.`, false);
+    if (v.ready && this.waiting) say("Kuroi is live. Its contract is deployed and trading has started.");
     this.waiting = v.waitingFor !== null || (this.waiting && !v.ready);
 
     // The first win at once, then together, so that a good hour is not fifty messages.
     if (this.wins.n > 0 && v.now - this.winsAt >= WINS_EVERY_MS) {
       const { n, usd, route } = this.wins;
-      out.push(n === 1 ? `Won ${money(usd)} after gas (${route})` : `${n} wins, ${money(usd)} after gas`);
+      say(n === 1 ? `Won ${money(usd)} after gas (${route})` : `${n} wins, ${money(usd)} after gas`);
       this.wins = { n: 0, usd: 0, route: "" };
       this.winsAt = v.now;
     }

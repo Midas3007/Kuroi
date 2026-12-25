@@ -31,7 +31,7 @@ export class Endpoint {
   private fails = 0;
   private restUntil = 0;
   /** What this node was asked and how often it had to rest, for the log. */
-  readonly stats = { requests: 0, bytes: 0, rests: 0 };
+  readonly stats = { requests: 0, bytes: 0, rests: 0, why: "" };
 
   private readonly perCall: boolean;
 
@@ -51,12 +51,14 @@ export class Endpoint {
     return Date.now() < this.restUntil;
   }
 
-  private outcome(ok: boolean): void {
-    this.fails = ok ? 0 : this.fails + 1;
+  /** @param why What went wrong, or null when it answered. */
+  private outcome(why: string | null): void {
+    this.fails = why === null ? 0 : this.fails + 1;
     if (this.fails < FAILS_TO_REST) return;
     this.fails = 0;
     this.restUntil = Date.now() + REST_MS;
     this.stats.rests++;
+    this.stats.why = (why ?? "").replaceAll(this.url, "").replaceAll(`${host(this.url)}: `, "").slice(0, 60);
   }
 
   private async slot(calls: number): Promise<void> {
@@ -71,10 +73,10 @@ export class Endpoint {
     await this.slot(calls.length);
     try {
       const out = await this.post(calls, timeoutMs);
-      this.outcome(!out.some((r) => r.error && isRefusal(r.error.message)));
+      this.outcome(out.find((r) => r.error && isRefusal(r.error.message))?.error?.message ?? null);
       return out;
     } catch (e) {
-      this.outcome(false);
+      this.outcome((e as Error).message);
       throw e;
     }
   }
@@ -82,7 +84,9 @@ export class Endpoint {
   private async post(calls: RpcCall[], timeoutMs: number): Promise<RpcResult[]> {
     const first = this.id;
     this.id += calls.length;
-    const text = JSON.stringify(calls.map((c, i) => ({ jsonrpc: "2.0", id: first + i, ...c })));
+    const asked = calls.map((c, i) => ({ jsonrpc: "2.0", id: first + i, ...c }));
+    // Monad's public nodes take 20 requests a second but only 5 batches, and a list of one counts as a batch.
+    const text = JSON.stringify(asked.length === 1 ? asked[0] : asked);
     this.stats.requests++;
     this.stats.bytes += text.length;
     const res = await fetch(this.url, {
@@ -93,6 +97,7 @@ export class Endpoint {
     });
     if (!res.ok) throw new RpcRefused(`${host(this.url)}: HTTP ${res.status}`);
     const body = (await res.json()) as (RpcResult & { id: number })[] | RpcResult;
+    if (calls.length === 1 && body && !Array.isArray(body)) return [body];
     if (!Array.isArray(body)) throw new RpcRefused(`${host(this.url)}: ${body.error?.message ?? "batch rejected"}`);
     const out: RpcResult[] = new Array(calls.length);
     for (const r of body) out[r.id - first] = r;

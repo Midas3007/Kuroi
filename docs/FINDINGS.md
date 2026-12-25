@@ -141,7 +141,9 @@ Limits worth knowing:
   blocks (3 s).
 - In a crash the bot watches the 200 largest loans near their line and leaves the rest.
 - Some collateral cannot be sold on Monad at all. The bot sees those loans, values them at $0 and leaves them.
-- The free nodes allow about 12 calls a second each. The bot stays well under that and reads a block's changes in about
+- The free nodes allow 20 requests a second each, but only 5 batches, and a list with one question counts as a batch. At 12 a second
+  three of them refused 170 of 180 such lists, and none of 180 plain questions. The bot used to send lists.
+- We plan with about 12 calls a second each. The bot stays well under that and reads a block's changes in about
   110 ms. A paid node would mostly buy reliability.
 - The block header flagged every price change in 700 blocks checked and every loan change in 400, so 60-75% of price
   reads could be skipped.

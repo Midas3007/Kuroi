@@ -510,7 +510,7 @@ async function withNodes(answers: ((id: number) => [status: number, body: object
     createServer((req, res) => {
       let text = "";
       req.on("data", (d) => (text += d)).on("end", () => {
-        const [status, body, delay = 0] = answer(JSON.parse(text)[0].id);
+        const [status, body, delay = 0] = answer(JSON.parse(text).id);
         setTimeout(() => res.writeHead(status).end(JSON.stringify(body)), delay);
       });
     }),
@@ -522,9 +522,30 @@ async function withNodes(answers: ((id: number) => [status: number, body: object
     for (const s of servers) s.close();
   }
 }
-const good = (result: string, delay = 0) => (id: number): [number, object, number] => [200, [{ id, result }], delay];
-const bad = (message: string) => (id: number): [number, object] => [200, [{ id, error: { code: -32000, message } }]];
+const good = (result: string, delay = 0) => (id: number): [number, object, number] => [200, { id, result }, delay];
+const bad = (message: string) => (id: number): [number, object] => [200, { id, error: { code: -32000, message } }];
 const ASK = { method: "eth_call", params: [] };
+
+test("one question is not sent as a batch, of which nodes allow fewer", async () => {
+  const seen: boolean[] = [];
+  const server = createServer((req, res) => {
+    let text = "";
+    req.on("data", (d) => (text += d)).on("end", () => {
+      const q = JSON.parse(text);
+      seen.push(Array.isArray(q));
+      res.end(JSON.stringify(Array.isArray(q) ? q.map((x) => ({ id: x.id, result: x.method })).reverse() : { id: q.id, result: q.method }));
+    });
+  });
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  try {
+    const n = new Endpoint(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 1000);
+    assert.deepEqual((await n.batch([{ method: "a", params: [] }])).map((r) => r.result), ["a"]);
+    assert.deepEqual((await n.batch([{ method: "a", params: [] }, { method: "b", params: [] }])).map((r) => r.result), ["a", "b"]);
+    assert.deepEqual(seen, [false, true]);
+  } finally {
+    server.close();
+  }
+});
 
 test("a node that refuses twice in a row is left alone, and a revert is not a refusal", async () => {
   assert.ok(isRefusal("monthly capacity exceeded") && isRefusal("daily request limit reached") && isRefusal("Too many requests"));
