@@ -66,6 +66,8 @@ export interface Settings {
   resume: string | null;
   /** The profit-sharing contract to replace, and the trading contract with it. Does nothing once that is done. */
   replace: Address | null;
+  /** Any new value measures once, at the start, how fast transactions land. */
+  probe: string | null;
   /** Turns on the Telegram panel. From @BotFather. */
   telegramToken: string | null;
   /** True when files written to `dataDir` survive a restart. */
@@ -173,6 +175,7 @@ export function loadSettings(env: Env): Settings {
     key: key as Hex | null,
     resume: env.KUROI_RESUME || null,
     replace: replace ? getAddress(replace) : null,
+    probe: env.KUROI_PROBE?.trim() || null,
     telegramToken,
     // On Railway everything outside a volume is thrown away at each deploy.
     durable: !env.RAILWAY_ENVIRONMENT_ID || Boolean(volume && (env.KUROI_DATA_DIR || volume).startsWith(volume)),

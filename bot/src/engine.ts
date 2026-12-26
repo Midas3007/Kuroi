@@ -126,7 +126,8 @@ export interface EngineDeps {
   nodes: Endpoint[];
   /** An optional private node, used only for the last check before a trade. The send reaches it through `sendNodes`. */
   privateNode?: Endpoint | null;
-  sendNodes: Endpoint[];
+  /** Every way out: a transaction goes to all of them at once. */
+  sendNodes: Pick<Endpoint, "batch">[];
   prices: Pick<Prices, "usd" | "monUsd">;
   safety: Safety;
   ledger: Ledger;

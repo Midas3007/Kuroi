@@ -28,6 +28,7 @@ import { TOKENS } from "../plan.ts";
 import { Alerts, daily, paidText, paidToYou, span, type MoneyView, type PaidOut, type View } from "../panel.ts";
 import { holdings, hostingDue, payOut } from "../payout.ts";
 import { Prices } from "../prices.ts";
+import { probe } from "../probe.ts";
 import { refuel } from "../refuel.ts";
 import { Endpoint, fastest, host, runAll } from "../rpc.ts";
 import { Safety } from "../safety.ts";
@@ -159,7 +160,7 @@ async function goLive(): Promise<void> {
     if (cfg.resume && safety.resume(cfg.resume)) log("resumed by KUROI_RESUME");
     await ensureHelpers(nodes, account, cfg.limits.minBalanceMon, log);
     engine = await Engine.create({
-      live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, sendNodes, privateNode, prices, safety, rates,
+      live: { ...cfg.limits, contract: c.address, key: "0x" }, account, nodes, sendNodes: [...feed.lines, ...sendNodes], privateNode, prices, safety, rates,
       ledger: trades,
       refuse: (kind) => switches.refuse(kind),
       saveRates: (r) => keep(ratesPath, JSON.stringify(r)),
@@ -615,7 +616,7 @@ function summary(): void {
   );
   totals.scanMs = [];
   log(`  read ${totals.reads} times: ${(totals.routeReads / Math.max(1, totals.blocks)).toFixed(1)} of ${ROUTES.length} pairs a block, loans in ${totals.loanReads} blocks`);
-  const all = [...new Set([...nodes, ...slow, ...historyNodes, ...eventNodes, ...sendNodes])];
+  const all = [...new Set([...nodes, ...slow, ...historyNodes, ...eventNodes, ...sendNodes, ...feed.lines])];
   const bytes = all.reduce((t, n) => t + n.stats.bytes, 0);
   const rests = all.filter((n) => n.stats.rests > 0).map((n) => `${host(n.url)} ${n.stats.rests} (${n.stats.why})`);
   const perMonth = (bytes / (Date.now() - startedAt)) * 2.592;
@@ -669,6 +670,17 @@ log(`${ROUTES.length} routes, ${cfg.ws.length} block feeds (${cfg.ws.map(host).j
 const AWAY_MS = 300_000;
 const away = today.state.seen > 0 ? Date.now() - today.state.seen : 0;
 if (away > AWAY_MS) telegram?.say(`Kuroi is back. It was offline for ${span(away)}.`, { members: true });
+const probePath = join(cfg.dataDir, "probe.json");
+if (cfg.mode === "live" && cfg.probe && !(existsSync(probePath) && JSON.parse(readFileSync(probePath, "utf8")) === cfg.probe)) {
+  // Before the engine exists, so nothing else can use the wallet. Marked as done first: a restart must not repeat it.
+  save(probePath, JSON.stringify(cfg.probe));
+  let tell: (h: Head) => void = () => {};
+  const heads = new HeadRace(cfg.ws, (h) => tell(h));
+  heads.start();
+  const nextHead = () => new Promise<Head>((ok) => (tell = ok));
+  await background("probe", nextHead().then(() => probe({ account: executorAccount(cfg), nodes, http: sendNodes, lines: heads.lines, nextHead, log })));
+  heads.stop();
+}
 if (cfg.mode === "live") await background("setup", goLive());
 feed.start();
 void telegram?.run();
