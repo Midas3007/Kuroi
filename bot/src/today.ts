@@ -3,11 +3,13 @@ import type { Landed } from "./engine.ts";
 import { save } from "./setup.ts";
 
 /** Counted elsewhere since the start of the process. */
-export type Counter = "blocks" | "rivals" | "rivalUsd" | "loans" | "quotes" | "tries";
+export type Counter = "blocks" | "rivals" | "rivalUsd" | "quotes" | "tries";
 
 export interface DayState {
   day: string;
   counts: Record<Counter, number>;
+  /** Loans that went under. Named rather than counted, because a restart finds the same ones again. */
+  under: string[];
   gaps: Record<string, { n: number; best: number }>;
   won: number;
   lost: number;
@@ -20,7 +22,7 @@ export interface DayState {
 }
 
 const empty = (day: string): DayState => ({
-  day, counts: { blocks: 0, rivals: 0, rivalUsd: 0, loans: 0, quotes: 0, tries: 0 }, gaps: {}, won: 0, lost: 0, netUsd: 0, triesUsd: 0, errors: {}, seen: 0,
+  day, counts: { blocks: 0, rivals: 0, rivalUsd: 0, quotes: 0, tries: 0 }, under: [], gaps: {}, won: 0, lost: 0, netUsd: 0, triesUsd: 0, errors: {}, seen: 0,
 });
 const dayOf = (now: number) => new Date(now).toISOString().slice(0, 10);
 
@@ -53,6 +55,10 @@ export class Today {
     const g = (this.state.gaps[name] ??= { n: 0, best: 0 });
     if (first) g.n++;
     g.best = Math.max(g.best, usd);
+  }
+
+  wentUnder(loan: string): void {
+    if (!this.state.under.includes(loan)) this.state.under.push(loan);
   }
 
   landed(r: Landed): void {

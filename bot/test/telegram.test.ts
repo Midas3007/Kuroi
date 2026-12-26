@@ -21,7 +21,7 @@ function view(over: Partial<View> = {}): View {
     now: NOW, live: true, blockAt: NOW, halted: null, blocked: null, restUntil: 0, waitingFor: null, ready: true, paused: false,
     switches: { liquidations: true, tries: true, dex: true, rfq: true }, mon: 240, minMon: 10, gasTarget: 300, lossUsed: 0.4, lossLimit: 2,
     today: {
-      day: "2026-12-25", counts: { blocks: 48_790, rivals: 2, rivalUsd: 0.31, loans: 1, quotes: 979, tries: 40 },
+      day: "2026-12-25", counts: { blocks: 48_790, rivals: 2, rivalUsd: 0.31, quotes: 979, tries: 40 }, under: ["aave::0x01"],
       gaps: { "MON v4>kuru": { n: 1, best: 0.2337 } }, won: 3, lost: 9, netUsd: 1.84, triesUsd: 0.08, errors: {}, seen: NOW,
     },
     ...over,
@@ -180,11 +180,15 @@ test("the day's numbers survive a restart and are handed over once at midnight",
   t.landed({ ...landed, lane: "try", won: false, grossUsd: 0, feeUsd: 0.05 });
   t.landed({ ...landed, lane: "payout", won: true, grossUsd: 0, feeUsd: 0.05 });
   t.error("scan", NOW);
+  t.wentUnder("aave::0x01");
   t.save(NOW);
   const u = new Today(path, NOW);
   assert.deepEqual(u.state, t.state);
   assert.deepEqual([u.state.won, u.state.lost, Number(u.state.netUsd.toFixed(9)), u.state.triesUsd], [1, 1, 0.7, 0.05]);
   assert.deepEqual(u.state.gaps, { MON: { n: 1, best: 0.3 } });
+  u.wentUnder("aave::0x01"); // found again by the new process
+  u.wentUnder("aave::0x02");
+  assert.equal(u.state.under.length, 2);
   u.follow("blocks", 10); // a new process counts from zero
   assert.equal(u.state.counts.blocks, 160);
   assert.equal(u.roll(NOW), null);

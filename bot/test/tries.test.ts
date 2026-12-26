@@ -143,6 +143,34 @@ test("a loan that goes under with a sale prepared is taken at once, and planned 
   assert.equal(planned, 1);
 });
 
+test("a loan counts as gone under once, and only when its collateral can be sold", async () => {
+  const told: string[] = [];
+  const lines: string[] = [];
+  const under = { ...loan, health: 0.99 };
+  const make = (collateral: `0x${string}`) => {
+    const { d } = desk({
+      wentUnder: (l) => told.push(l.user),
+      log: (s) => lines.push(s),
+      shadow: { run: async () => [] } as never,
+    });
+    const held = { price: 1n, decimals: 0 };
+    const holdingsOf = async () => [
+      { ...held, asset: collateral, collateral: 100n, debt: 0n },
+      { ...held, asset: T.usdc, collateral: 0n, debt: 90n },
+    ];
+    return new LiquidationHunter(d, { holdingsOf } as unknown as LoanBook);
+  };
+  const stuck = make("0x9c82eB49B51F7Dc61e22Ff347931CA32aDc6cd90");
+  await stuck.onUnder([under], 10);
+  assert.deepEqual([told.length, stuck.totals.seen], [0, 0]);
+  assert.match(lines[0]!, /nobody buys what backs it/);
+  const real = make(T.wmon);
+  await real.onUnder([under], 10);
+  await real.onUnder([under], 10_000);
+  assert.deepEqual([told.length, real.totals.seen], [1, 1]);
+  assert.match(lines[1]!, /worth \$0\.00 to us/);
+});
+
 test("the exchange feed forgets its prices when it goes quiet, and reconnects", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const sockets: any[] = [];

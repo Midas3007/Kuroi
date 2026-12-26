@@ -171,7 +171,7 @@ function dayLines(d: DayState, live: boolean): string[] {
     `Price gaps seen: ${gapsOf(d).reduce((n, [, g]) => n + g.n, 0)}`,
     ...top.map(([name, g]) => `  ${name}: ${g.n}, best ${money(g.best)}`),
     `Taken by rivals: ${c.rivals} (${money(c.rivalUsd)})`,
-    `Loans that went under: ${c.loans}`,
+    `Loans that went under: ${d.under.length}`,
     `KyberSwap prices checked: ${c.quotes.toLocaleString("en-US")}`,
   ];
 }

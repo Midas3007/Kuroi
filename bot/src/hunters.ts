@@ -28,6 +28,8 @@ export interface Desk {
   /** The sale prepared for a loan before it crossed its line. */
   prepared?: (l: Loan) => Outcome | null;
   head: () => number;
+  /** Told once about each loan that went under and whose collateral can be sold. */
+  wentUnder?: (l: Loan) => void;
 }
 
 /** Up to this many blocks back, about 10 minutes, any public node has the events. */
@@ -37,10 +39,11 @@ const usdOf = (d: Desk) => (o: Outcome) => d.prices.usd(o.plan.token, o.profit) 
 
 /** Watches every loan near the line and liquidates the ones that cross it. */
 export class LiquidationHunter {
-  /** Loans that went under while we watched, and what they were worth. */
+  /** Loans that went under while we watched and whose collateral can be sold, and what they were worth. */
   readonly totals = { seen: 0, profitable: 0, usd: 0, sent: 0 };
   private readonly retryAt = new Map<string, { block: number; fails: number }>();
   private readonly known = new Set<string>();
+  private counted = new Set<string>();
   private readonly d: Desk;
   private readonly book: LoanBook;
   /** Loans being worked on, and whether they are waiting for Kyber, which can take seconds. */
@@ -76,14 +79,12 @@ export class LiquidationHunter {
     const { d } = this;
     const key = loanKey(l);
     const first = !this.known.has(key);
-    if (first) {
-      this.known.add(key);
-      this.totals.seen++;
-    }
+    this.known.add(key);
     const t = Date.now();
     const ahead = d.prepared?.(l);
     const struck = ahead ? await d.fire(l.proto, ahead, true) : null;
     if (struck) {
+      this.count(l);
       this.totals.sent++;
       this.retryAt.set(key, { block: block + 4, fails: 0 });
       const usd = usdOf(d)(ahead!);
@@ -103,6 +104,9 @@ export class LiquidationHunter {
       this.working.set(key, "kyber");
       best = await this.viaKyber(l, block);
     }
+    // Some loans stay under for good, because nobody buys what backs them. Those are not news.
+    const canSell = sellable.length > 0 || best !== null;
+    if (canSell) this.count(l);
     const usd = best ? usdOf(d)(best) : 0;
     const hash = best && usd > 0 ? await d.fire(l.proto, best) : null;
 
@@ -119,7 +123,14 @@ export class LiquidationHunter {
       type: "loan", block, proto: l.proto, user: l.user, market: l.market?.id, health: l.health, debtUsd: l.debtUsd,
       profitUsd: usd, gas: best?.gas, path: best?.plan.hops.map((h) => h.type), ms: Date.now() - t, hash,
     });
-    d.log(`loan ${l.proto} ${l.user.slice(0, 10)} owes $${l.debtUsd.toFixed(0)}, worth $${usd.toFixed(2)} to us  block ${block}${hash ? `  sent ${hash}` : ""}`);
+    d.log(`loan ${l.proto} ${l.user.slice(0, 10)} owes $${l.debtUsd.toFixed(0)}, ${canSell ? `worth $${usd.toFixed(2)} to us` : "but nobody buys what backs it"}  block ${block}${hash ? `  sent ${hash}` : ""}`);
+  }
+
+  private count(l: Loan): void {
+    if (this.counted.has(loanKey(l))) return;
+    this.counted.add(loanKey(l));
+    this.totals.seen++;
+    this.d.wentUnder?.(l);
   }
 
   /** Collateral with no pool in our table: ask Kyber where to sell it. Slower, but covers any token. */
@@ -146,6 +157,7 @@ export class LiquidationHunter {
     try {
       await this.book.refresh();
       const hot = new Set(this.book.hot.map(loanKey));
+      this.counted = new Set([...this.counted].filter((k) => hot.has(k)));
       for (const k of this.known) if (!hot.has(k)) this.known.delete(k);
       for (const [k, v] of this.retryAt) if (v.block < block - 12_000) this.retryAt.delete(k);
     } finally {

@@ -21,7 +21,7 @@ import { LiquidationHunter, RfqHunter, type Desk } from "../hunters.ts";
 import { Kyber } from "../kyber.ts";
 import { Ledger } from "../ledger.ts";
 import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
-import { LoanBook, type BookState, type Loan } from "../loans.ts";
+import { LoanBook, loanKey, type BookState, type Loan } from "../loans.ts";
 import { fetchScales, hex, must } from "../market.ts";
 import { TOKENS } from "../plan.ts";
 import { Alerts, daily, paidText, paidToYou, span, type MoneyView, type PaidOut, type View } from "../panel.ts";
@@ -260,7 +260,6 @@ function tally(): void {
   today.follow("blocks", totals.blocks);
   today.follow("rivals", totals.arbs);
   today.follow("rivalUsd", totals.arbUsd);
-  if (hunter) today.follow("loans", hunter.totals.seen);
   if (forecaster) today.follow("tries", engine ? forecaster.totals.sent : forecaster.totals.tries);
   if (rfq) today.follow("quotes", rfq.totals.checks);
 }
@@ -292,6 +291,7 @@ const desk: Desk = {
   shadow: new Shadow(nodes, null),
   kyber: new Kyber(),
   head: () => newest,
+  wentUnder: (l) => today.wentUnder(loanKey(l)),
   fire: async (kind, o, prepared) => (engine ? engine.onOutcome(kind, o, newest, baseFee, prepared) : null),
   blind: async (o, priceWei) => {
     if (switches.refuse("tries")) return "refused";
