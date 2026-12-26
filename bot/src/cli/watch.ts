@@ -19,6 +19,7 @@ import { FEEDS } from "../forecast.ts";
 import { HeadRace, type Head } from "../feed.ts";
 import { LiquidationHunter, RfqHunter, type Desk } from "../hunters.ts";
 import { Kyber } from "../kyber.ts";
+import { CHAIN_WEI, MARKER_GAS } from "../ladder.ts";
 import { Ledger } from "../ledger.ts";
 import { decodeScan, LENS_OVERRIDE, scanCall, type Snapshot } from "../lens.ts";
 import { LoanBook, loanKey, type BookState, type Loan } from "../loans.ts";
@@ -293,16 +294,20 @@ const desk: Desk = {
   head: () => newest,
   wentUnder: (l) => today.wentUnder(loanKey(l)),
   fire: async (kind, o, prepared) => (engine ? engine.onOutcome(kind, o, newest, baseFee, prepared) : null),
-  blind: async (o, priceWei) => {
+  blind: async (chain) => {
     if (switches.refuse("tries")) return "refused";
-    if (engine) return (await engine.onForecast(o, newest, priceWei)) ?? "refused";
+    if (engine) return (await engine.onForecast(chain, newest)) ?? "refused";
+    const wei = chain.reduce((sum, x) => sum + (x.sale?.gas ?? MARKER_GAS) * x.priceWei, 0n);
+    paper.usd += (Number(wei) / 1e18) * prices.monUsd;
+    return null;
+  },
+  room: () => {
+    if (engine) return engine.tryRoom();
     // Only watching. The same budget applies, or the log would promise more than the bot could do.
-    const usd = (Number(o.gas * priceWei) / 1e18) * prices.monUsd;
     const day = new Date().toISOString().slice(0, 10);
     if (paper.day !== day) Object.assign(paper, { day, usd: 0 });
-    if (paper.usd + usd > cfg.limits.dailyTriesUsd) return "refused";
-    paper.usd += usd;
-    return null;
+    const left = Math.max(0, (cfg.limits.dailyTriesUsd - paper.usd) / prices.monUsd) || 0;
+    return left > Number(CHAIN_WEI) / 1e18 ? CHAIN_WEI : BigInt(Math.floor(left * 1e9)) * 10n ** 9n;
   },
   prepared: (l) => forecaster?.planFor(l) ?? null,
 };

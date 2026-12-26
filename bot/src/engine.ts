@@ -3,7 +3,9 @@ import { accessList } from "./access.ts";
 import type { Log } from "./arbs.ts";
 import { chooseBid, LADDER, LIQUIDATION_LADDER, WinRates } from "./bid.ts";
 import { ADDR, CHAIN_ID, ROUTES } from "./config.ts";
+import { BID_GAS, chooseTop, encodeBid, GAP_BIDS, LOAN_BIDS } from "./fastlane.ts";
 import { kuroiAbi } from "./generated/kuroi.ts";
+import { CHAIN_WEI, MARKER_GAS } from "./ladder.ts";
 import type { Ledger } from "./ledger.ts";
 import type { Snapshot } from "./lens.ts";
 import { hex, must } from "./market.ts";
@@ -16,9 +18,12 @@ import type { LiveSettings } from "./settings.ts";
 import type { Outcome } from "./shadow.ts";
 import type { SwitchName } from "./switches.ts";
 import { encodeTrade } from "./trade.ts";
+import type { Step } from "./tries.ts";
 
 const abi = kuroiAbi;
 const PROFIT = toEventSelector("event Profit(address indexed token, uint256 amount)");
+/** Part of the profit that was sold to pay for a bid. */
+const BID = toEventSelector("event Bid(address indexed token, uint256 sold, uint256 bid)");
 
 /** Blocks after the one we read in which the trade may still run. A transaction lands 1-3 blocks later. */
 const LIFETIME = 3;
@@ -36,14 +41,15 @@ const LISTED_MARGIN_PCT = 125n;
 /** Monad's cap on gas spend in flight, once an account already has a transaction in the last 3 blocks. */
 const RESERVE_WEI = 10n * 10n ** 18n;
 const RESERVE_BLOCKS = 3;
-/** Tries waiting to land at once. Every block needs its own, and one takes 1-3 blocks. */
-const MAX_TRIES_IN_FLIGHT = 9;
 /** A gap whose test run failed is left alone for this many blocks, doubling up to the second number. */
 const COOL_OFF = [2, 256] as const;
 
 /** How often, and how far apart, busy nodes are asked about something that is not urgent. */
 const ERRAND_ASKS = 10;
 const ERRAND_WAIT_MS = 1000;
+
+/** What a bid pays per gas on top of the base fee. Its place in the auction does not depend on it. */
+const AUCTION_TIP = 2n * 10n ** 9n;
 
 const NOT_WORTH_IT = "not worth the gas";
 
@@ -56,6 +62,8 @@ interface Sent extends Pending {
   route: string;
   rung: number;
   costWei: bigint;
+  /** Sent as a bid in FastLane's auction. One that loses still counts as a transaction that worked. */
+  auction: boolean;
   /** Nothing else was in flight when it was sent, so Monad does not count it towards the 10 MON. */
   first: boolean;
   maxFeeWei: bigint;
@@ -77,6 +85,7 @@ interface Order {
   data: Hex;
   /** Storage the transaction will touch, which makes it cheaper. */
   list?: AccessList;
+  auction?: boolean;
   gasLimit: bigint;
   /** Charged per gas: base fee and tip together, as far as we know now. */
   priceWei: bigint;
@@ -84,6 +93,12 @@ interface Order {
   maxFeeWei: bigint;
   /** Extra fields for the log. */
   note: object;
+}
+
+interface Fate {
+  accepted: boolean;
+  hash: Hex;
+  errors: string[];
 }
 
 interface Receipt {
@@ -128,6 +143,8 @@ export class Engine {
   private readonly d: EngineDeps;
   private readonly nonces: Nonces<Sent>;
   private readonly enabled = new Set<number>();
+  /** Whether the contract can bid in FastLane's auction. Those deployed before 26 December 2026 cannot. */
+  auctions = false;
   /** Why the last opportunity was not sent, or "" if the last snapshot had none. */
   lastSkip = "";
   /** Lanes with a transaction being prepared. */
@@ -172,6 +189,12 @@ export class Engine {
 
     const e = new Engine(d, Number(latest));
     e.balance = BigInt(balance);
+    const call = { to, data: encodeFunctionData({ abi, functionName: "fastLane" }) };
+    const auction = await fastest(d.nodes, { method: "eth_call", params: [call, "latest"] }).catch((err: Error) => {
+      if (/revert/i.test(err.message)) return null;
+      throw err;
+    });
+    e.auctions = typeof auction === "string" && decodeFunctionResult({ abi, functionName: "fastLane", data: auction as Hex }).toLowerCase() === ADDR.fastLane.toLowerCase();
     routes.forEach((data: Hex, i) => {
       const on = decodeFunctionResult({ abi, functionName: "routes", data });
       const want = ROUTES[i]!;
@@ -278,7 +301,7 @@ export class Engine {
     }
 
     const gapUsd = Number(run.value) / 1e6;
-    const hash = await this.bidAndSend("dex", "arb", route, block, data, gasLimit, baseFeeWei, gapUsd, LADDER, live.maxFeeUsd, list);
+    const hash = await this.bidAndSend("dex", "arb", route, block, data, gasLimit, baseFeeWei, gapUsd, { token: ADDR.usdc, amount: run.value }, live.maxFeeUsd, list);
     return hash ?? (this.lastSkip === NOT_WORTH_IT ? "small" : null);
   }
 
@@ -304,7 +327,7 @@ export class Engine {
       if (gapUsd === null) return this.skip(block, kind, "no price for the profit token");
       return await this.bidAndSend(
         kind === "rfq" ? "rfq" : "liquidations", lane, kind, block, data, o.gas, baseFeeWei, gapUsd,
-        kind === "rfq" ? LADDER : LIQUIDATION_LADDER,
+        { token: o.plan.token, amount: profit },
         kind === "rfq" ? live.maxFeeUsd : live.maxLiquidationFeeUsd,
         o.list,
       );
@@ -314,22 +337,43 @@ export class Engine {
   }
 
   /**
-   * Sends a liquidation of a loan that is still healthy, hoping a price update lands in front of it in the same block.
-   * Nearly all of these fail, so they are cheap, unchecked and paid from their own budget.
+   * Sends liquidations of loans that are still healthy, hoping a price update lands in front of one in the same block, see
+   * `ladder.ts`. Nearly all of these fail, so they are cheap, unchecked and paid from their own budget. All or nothing: the
+   * later ones cannot land without the earlier ones.
    */
-  async onForecast(o: Outcome, block: number, priceWei: bigint): Promise<Hex | null> {
-    if ([...this.nonces.pending.values()].filter((p) => p.lane === "try").length >= MAX_TRIES_IN_FLIGHT) return null;
-    const costWei = o.gas * priceWei;
-    const refused = this.d.refuse?.("tries") ?? this.d.safety.refuseTry(this.usd(costWei)) ?? this.overBudget(costWei, block);
+  async onForecast(chain: Step[], block: number): Promise<Hex | null> {
+    const cost = (x: Step) => (x.sale?.gas ?? MARKER_GAS) * x.priceWei;
+    const costWei = chain.reduce((sum, x) => sum + cost(x), 0n);
+    const refused = this.d.refuse?.("tries") ?? this.d.safety.refuseTry(this.usd(costWei + this.trying())) ?? this.overBudget(costWei, block);
     if (refused) {
       this.lastSkip = refused;
       return null;
     }
     // Price updates pay a fixed total per gas. So do we: the tip is whatever the base fee leaves of it.
-    return this.send({
-      lane: "try", route: "try", rung: 0, block, data: encodePlan(o.plan, block + LIFETIME), list: o.list, gasLimit: o.gas,
-      priceWei, tipWei: priceWei, maxFeeWei: priceWei, note: { feeUsd: this.usd(costWei) },
-    });
+    const hashes = await this.sendAll(
+      chain.map((x) => ({
+        lane: "try", route: x.sale ? "try" : "marker", rung: 0, block, priceWei: x.priceWei, tipWei: x.priceWei, maxFeeWei: x.priceWei,
+        ...(x.sale
+          ? { data: encodePlan(x.sale.plan, block + LIFETIME), list: x.sale.list, gasLimit: x.sale.gas }
+          : { to: this.d.account.address, data: "0x" as Hex, gasLimit: MARKER_GAS }),
+        note: { feeUsd: this.usd(cost(x)) },
+      })),
+    );
+    return hashes.findLast((h) => h !== null) ?? null;
+  }
+
+  /** The most a chain of tries may cost now, in wei. */
+  tryRoom(): bigint {
+    if (!(this.d.prices.monUsd > 0)) return 0n;
+    const budget = BigInt(Math.max(0, Math.floor((this.d.safety.leftForTriesUsd() / this.d.prices.monUsd) * 1e9))) * 10n ** 9n;
+    const spare = this.balance - this.waiting() - BigInt(Math.floor(this.d.live.minBalanceMon * 1e18));
+    const room = [budget - this.trying(), spare, RESERVE_WEI - this.inFlight(this.block), CHAIN_WEI].reduce((a, b) => (a < b ? a : b));
+    return room > 0n ? room : 0n;
+  }
+
+  /** Cost of the tries that have not landed. Their budget is only charged once they do. */
+  private trying(): bigint {
+    return [...this.nonces.pending.values()].reduce((sum, p) => sum + (p.lane === "try" ? p.costWei : 0n), 0n);
   }
 
   /**
@@ -374,7 +418,7 @@ export class Engine {
   }
 
   private async bidAndSend(
-    strategy: SwitchName, lane: Lane, route: string, block: number, data: Hex, gasLimit: bigint, baseFeeWei: bigint, gapUsd: number, ladder: typeof LADDER,
+    strategy: SwitchName, lane: Lane, route: string, block: number, data: Hex, gasLimit: bigint, baseFeeWei: bigint, gapUsd: number, profit: { token: Address; amount: bigint },
     cap: number, list?: AccessList,
   ): Promise<Hex | null> {
     const { live, safety, rates, prices } = this.d;
@@ -390,7 +434,28 @@ export class Engine {
     const minFeeUsd = this.usd(gasLimit * baseFeeWei);
     if (minFeeUsd > spare) return this.skip(block, route, "MON balance too low", { gapUsd });
     if (minFeeUsd > safety.leftUsd()) return this.skip(block, route, "would pass the daily loss limit", { gapUsd });
-    const bid = chooseBid({ route, gapUsd, gasLimit, baseFeeWei, monUsd: prices.monUsd }, rates, limits, ladder);
+    const about = { gapUsd, gasLimit, baseFeeWei, monUsd: prices.monUsd };
+    const bid = chooseBid({ route, ...about }, rates, limits, rests ? LADDER : LIQUIDATION_LADDER);
+    if (this.auctions) {
+      const name = `${route} auction`;
+      const ladder = rests ? GAP_BIDS : LOAN_BIDS;
+      const top = chooseTop({ route: name, ...about, tipWei: AUCTION_TIP }, rates, limits, ladder);
+      const deadline = block + LIFETIME;
+      const wrapped = top && top.expectedUsd > (bid?.expectedUsd ?? 0) && encodeBid({
+        contract: live.contract, call: data, token: profit.token, profit: profit.amount, share: ladder[top.rung]!.share,
+        bidWei: BigInt(Math.floor((top.bidUsd / prices.monUsd) * 1e9)) * 10n ** 9n, deadline,
+      });
+      if (wrapped) {
+        const [gas, priceWei] = [gasLimit + BID_GAS, baseFeeWei + AUCTION_TIP];
+        // Losing auctions is normal and only costs gas, so they do not count towards a losing streak.
+        const refused = safety.refuse(top.feeUsd, rests) ?? this.overBudget(gas * priceWei, block);
+        if (refused) return this.skip(block, name, refused, { gapUsd, feeUsd: top.feeUsd });
+        return this.send({
+          lane, route: name, rung: top.rung, block, to: ADDR.fastLane, data: wrapped, list, gasLimit: gas, priceWei, tipWei: AUCTION_TIP,
+          auction: true, maxFeeWei: (baseFeeWei * 5n) / 4n + AUCTION_TIP, note: { gapUsd, ...top },
+        });
+      }
+    }
     if (!bid) return this.skip(block, route, NOT_WORTH_IT, { gapUsd });
     const priceWei = baseFeeWei + bid.tipWei;
     const refused = safety.refuse(bid.feeUsd, rests) ?? this.overBudget(gasLimit * priceWei, block);
@@ -436,58 +501,87 @@ export class Engine {
   }
 
   private async send(o: Order): Promise<Hex | null> {
-    // Taken before anything is awaited, so that two transactions sent together never share a nonce.
-    const sent: Sent = {
-      nonce: this.nonces.peek(), sentBlock: o.block, lane: o.lane, hashes: [], route: o.route, rung: o.rung,
-      costWei: o.gasLimit * o.priceWei, first: this.alone(o.block), maxFeeWei: o.maxFeeWei, tipWei: o.tipWei, cancelledAt: null,
-      done: o.done,
-    };
-    const { nonce } = sent;
-    this.nonces.add(sent);
-    this.recent.push(sent);
-    const raw = await this.d.account.signTransaction({
-      type: "eip1559",
-      chainId: this.d.chainId ?? CHAIN_ID,
-      nonce,
-      to: o.to ?? this.d.live.contract,
-      data: o.data,
-      accessList: o.list,
-      gas: o.gasLimit,
-      maxPriorityFeePerGas: o.tipWei,
-      maxFeePerGas: o.maxFeeWei,
-    });
-    const { accepted, hash, errors } = await this.broadcast(raw);
-    if (!accepted) {
-      // With a later transaction behind it, the nonce has to be used: replace it at the next block.
-      if (!this.nonces.release(nonce)) {
-        sent.hashes.push(hash);
-        sent.sentBlock = o.block - STUCK_AFTER;
-      } else o.done?.(null);
-      return this.skip(o.block, o.route, "every node refused it", { errors });
-    }
-    sent.hashes.push(hash);
-    this.d.ledger.write({ type: "sent", block: o.block, route: o.route, hash, nonce, gasLimit: o.gasLimit, ...o.note });
-    return hash;
+    return (await this.sendAll([o]))[0]!;
   }
 
-  /** Sends to every node at once. A node that never answered may still have passed it on, so that counts as accepted. */
-  private async broadcast(raw: Hex): Promise<{ accepted: boolean; hash: Hex; errors: string[] }> {
-    const errors: string[] = [];
-    const ok = await Promise.all(
+  /** Sends transactions that must land in this order. Returns their hashes, with null for each that every node refused. */
+  private async sendAll(orders: Order[]): Promise<(Hex | null)[]> {
+    // Nonces are taken before anything is awaited, so that two transactions sent together never share one.
+    const all = orders.map((o) => {
+      const sent: Sent = {
+        nonce: this.nonces.peek(), sentBlock: o.block, lane: o.lane, hashes: [], route: o.route, rung: o.rung,
+        costWei: o.gasLimit * o.priceWei, first: this.alone(o.block), maxFeeWei: o.maxFeeWei, tipWei: o.tipWei, cancelledAt: null,
+        done: o.done, auction: o.auction ?? false,
+      };
+      this.nonces.add(sent);
+      this.recent.push(sent);
+      return { o, sent };
+    });
+    const raws = await Promise.all(
+      all.map(({ o, sent }) =>
+        this.d.account.signTransaction({
+          type: "eip1559",
+          chainId: this.d.chainId ?? CHAIN_ID,
+          nonce: sent.nonce,
+          to: o.to ?? this.d.live.contract,
+          data: o.data,
+          accessList: o.list,
+          gas: o.gasLimit,
+          maxPriorityFeePerGas: o.tipWei,
+          maxFeePerGas: o.maxFeeWei,
+        }),
+      ),
+    );
+    const fates = await this.broadcastAll(raws);
+    const hashes: (Hex | null)[] = [];
+    // Last first, as a nonce is only free again when nothing behind it is in use.
+    for (let i = all.length - 1; i >= 0; i--) {
+      const { o, sent } = all[i]!;
+      const { accepted, hash, errors } = fates[i]!;
+      if (accepted) {
+        sent.hashes.push(hash);
+        this.d.ledger.write({ type: "sent", block: o.block, route: o.route, hash, nonce: sent.nonce, gasLimit: o.gasLimit, ...o.note });
+      } else {
+        // With a later transaction behind it, the nonce has to be used: replace it at the next block.
+        if (!this.nonces.release(sent.nonce)) {
+          sent.hashes.push(hash);
+          sent.sentBlock = o.block - STUCK_AFTER;
+        } else o.done?.(null);
+        this.skip(o.block, o.route, "every node refused it", { errors });
+      }
+      hashes[i] = accepted ? hash : null;
+    }
+    return hashes;
+  }
+
+  private async broadcast(raw: Hex): Promise<Fate> {
+    return (await this.broadcastAll([raw]))[0]!;
+  }
+
+  /**
+   * Sends to every node at once, in one request each. A node that never answered may still have passed them on, so that
+   * counts as accepted.
+   */
+  private async broadcastAll(raws: Hex[]): Promise<Fate[]> {
+    const fates = raws.map((raw) => ({ accepted: false, hash: keccak256(raw), errors: [] as string[] }));
+    await Promise.all(
       this.d.sendNodes.map(async (n) => {
         try {
-          const [r] = await n.batch([{ method: "eth_sendRawTransaction", params: [raw] }], 3000);
-          if (!r?.error || /already known|already exists/i.test(r.error.message)) return true;
-          errors.push(r.error.message.slice(0, 120));
-          return false;
+          const answers = await n.batch(raws.map((raw) => ({ method: "eth_sendRawTransaction", params: [raw] })), 3000);
+          fates.forEach((f, i) => {
+            const error = answers[i]?.error;
+            if (!error || /already known|already exists/i.test(error.message)) f.accepted = true;
+            else f.errors.push(error.message.slice(0, 120));
+          });
         } catch (e) {
-          if (!(e instanceof RpcRefused)) return true;
-          errors.push(e.message);
-          return false;
+          for (const f of fates) {
+            if (e instanceof RpcRefused) f.errors.push(e.message);
+            else f.accepted = true;
+          }
         }
       }),
     );
-    return { accepted: ok.some(Boolean), hash: keccak256(raw), errors };
+    return fates;
   }
 
   /** Call on every new block. Books results and unblocks a stuck nonce. */
@@ -536,10 +630,14 @@ export class Engine {
 
   private bookOne(p: Sent, r: Receipt): void {
     const feeUsd = this.usd(BigInt(r.gasUsed) * BigInt(r.effectiveGasPrice));
-    const grossUsd = r.logs
-      .filter((l) => l.topics[0] === PROFIT && l.address.toLowerCase() === this.d.live.contract.toLowerCase())
-      .reduce((sum, l) => sum + (this.d.prices.usd(`0x${l.topics[1]!.slice(26)}` as Address, BigInt(l.data)) ?? 0), 0);
-    const won = r.status === "0x1" && r.transactionHash === p.hashes[0];
+    const ours = r.logs.filter((l) => l.address.toLowerCase() === this.d.live.contract.toLowerCase());
+    const total = (event: Hex) =>
+      ours
+        .filter((l) => l.topics[0] === event)
+        .reduce((sum, l) => sum + (this.d.prices.usd(`0x${l.topics[1]!.slice(26)}` as Address, BigInt(l.data.slice(0, 66))) ?? 0), 0);
+    const grossUsd = total(PROFIT) - total(BID);
+    // A marker does nothing, so it always works and never wins.
+    const won = r.status === "0x1" && r.transactionHash === p.hashes[0] && p.route !== "marker" && (!p.auction || ours.length > 0);
     this.nonces.settle(p.nonce);
     if (p.lane === "payout") {
       this.d.safety.record(-feeUsd, won, false);
@@ -548,13 +646,13 @@ export class Engine {
       return p.done?.(won ? r : null);
     }
     if (p.lane === "try" && !won) this.d.safety.recordTry(feeUsd);
-    else this.d.safety.record(grossUsd - feeUsd, won, p.lane === "arb");
+    else this.d.safety.record(grossUsd - feeUsd, won, p.lane === "arb" && !p.auction);
     if (p.lane !== "try") {
       this.d.rates.record(p.route, p.rung, won);
       this.d.saveRates(this.d.rates);
     }
     const blocksWaited = Number(r.blockNumber) - p.sentBlock;
-    this.d.ledger.write({
+    if (p.route !== "marker") this.d.ledger.write({
       type: "result", route: p.route, hash: r.transactionHash, won, grossUsd, feeUsd,
       block: Number(r.blockNumber), index: Number(r.transactionIndex), blocksWaited,
     });

@@ -52,6 +52,7 @@ contract KuroiArbAccessTest is Test {
     address payee = makeAddr("payee");
     address core = makeAddr("accountCore");
     address morpho = makeAddr("morpho");
+    address fastLane = makeAddr("fastLane");
     MockToken usdc = new MockToken(address(0));
     MockToken base = new MockToken(address(0));
     MockToken wrapper = new MockToken(address(base));
@@ -69,7 +70,7 @@ contract KuroiArbAccessTest is Test {
 
     function _deployPaying(address o, address e, address p) internal returns (KuroiArb) {
         return new KuroiArb(
-            KuroiArb.Config(o, e, p, address(pm), core, address(usdc), address(1), address(2), morpho),
+            KuroiArb.Config(o, e, p, address(pm), core, address(usdc), address(1), address(2), morpho, fastLane),
             new KuroiArb.Route[](0),
             new address[](0)
         );
@@ -134,6 +135,22 @@ contract KuroiArbAccessTest is Test {
         _expect(executor, late, KuroiArb.Expired.selector);
         _expect(owner, late, KuroiArb.Unauthorized.selector);
         _expect(executor, abi.encodePacked(arb.PLAN(), uint64(100), new bytes(52)), KuroiArb.BadCall.selector);
+    }
+
+    /// @dev Selling what is held here is only for paying a bid, out of what that bid earned.
+    function test_executorCannotStartASale() public {
+        usdc.mint(address(arb), 1e6);
+        bytes memory sale = abi.encodePacked(arb.PLAN(), uint64(block.number), uint8(4), address(usdc), new bytes(60));
+        _expect(executor, sale, KuroiArb.BadCall.selector);
+    }
+
+    function testFuzz_bidsOnlyThroughTheAuctionAndOnlyFromTheExecutor(address who) public {
+        bytes memory data = abi.encodePacked(uint128(0), uint16(0), _trade(block.number));
+        bytes4 no = KuroiArb.Unauthorized.selector;
+        if (who != fastLane) _expect(who, abi.encodeCall(KuroiArb.fastLaneCall, (executor, 0, data)), no);
+        if (who != executor) _expect(fastLane, abi.encodeCall(KuroiArb.fastLaneCall, (who, 0, data)), no);
+        // The real thing gets as far as looking up the route.
+        _expect(fastLane, abi.encodeCall(KuroiArb.fastLaneCall, (executor, 0, data)), KuroiArb.UnknownRoute.selector);
     }
 
     function test_refusesToDeployWithOneKeyForBothRoles() public {

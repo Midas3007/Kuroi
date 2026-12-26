@@ -89,6 +89,7 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
     safety: new Safety(limits, join(home, "safety.json"), join(home, "STOP")), ledger: new Ledger(home, "trades"),
     rates: new WinRates(), saveRates: () => {},
   });
+  engine.auctions = false; // a bid would leave less to share
   const head = async () => Number(await rpc("eth_blockNumber"));
   const snapshot = decodeScan(await rpc("eth_call", scanCall(ROUTES), "latest", LENS_OVERRIDE));
   let hash: Hex | null = null;
@@ -192,6 +193,9 @@ test("takes gas and hosting from the profit of a real gap, shares the rest betwe
   assert.equal(await usdcOf(bot.address), 1_000_000n);
   assert.ok(bot0 - (await monOf(bot.address)) < parseEther("5"), "only gas was spent");
   assert.deepEqual(await ensureContract(swap, [node], bot, () => assert.fail("must not deploy twice")), third);
+  // The same terms, for a newer trading contract.
+  const fourth = await ensureContract({ ...swap, replace: third.split }, [node], bot, console.log);
+  assert.ok("address" in fourth && fourth.split && fourth.address !== third.address && fourth.split !== third.split);
 });
 
 test("puts the read-only helpers on chain once, and gets the same answers from them", async () => {

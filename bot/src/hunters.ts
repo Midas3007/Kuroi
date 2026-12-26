@@ -10,6 +10,7 @@ import type { Prices } from "./prices.ts";
 import { checkRfq, RFQ_ROUTES } from "./rfq.ts";
 import type { Endpoint } from "./rpc.ts";
 import type { Outcome, Shadow } from "./shadow.ts";
+import type { Step } from "./tries.ts";
 
 /** What the hunters need from the running bot. `fire` does nothing while only watching. */
 export interface Desk {
@@ -23,8 +24,13 @@ export interface Desk {
   log: (s: string) => void;
   /** @param prepared The plan was made before the loan crossed its line, and is sent without another check. */
   fire: (kind: "aave" | "morpho" | "rfq", o: Outcome, prepared?: boolean) => Promise<Hex | null>;
-  /** Sends a liquidation of a loan that is still healthy. null while only watching, "refused" when a limit says no. */
-  blind: (o: Outcome, priceWei: bigint) => Promise<Hex | "refused" | null>;
+  /**
+   * Sends liquidations of loans that are still healthy, in this order. null while only watching, "refused" when a limit
+   * says no.
+   */
+  blind: (chain: Step[]) => Promise<Hex | "refused" | null>;
+  /** The most MON one such chain may cost now, in wei. */
+  room: () => bigint;
   /** The sale prepared for a loan before it crossed its line. */
   prepared?: (l: Loan) => Outcome | null;
   head: () => number;

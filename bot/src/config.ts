@@ -15,6 +15,7 @@ export const ADDR = {
   morpho: "0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee",
   kyberRouter: "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5",
   withdrawalLimiter: "0xF059F4AAb49Bd3AFB62134145EeAF38Fe103F0eA",
+  fastLane: "0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58",
 } as const satisfies Record<string, Address>;
 
 export interface PoolKey {

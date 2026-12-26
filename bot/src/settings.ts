@@ -64,7 +64,7 @@ export interface Settings {
   key: Hex | null;
   /** Any new value here restarts a bot that stopped itself. */
   resume: string | null;
-  /** The profit-sharing contract to replace with one on the terms now set. Does nothing once that is done. */
+  /** The profit-sharing contract to replace, and the trading contract with it. Does nothing once that is done. */
   replace: Address | null;
   /** Turns on the Telegram panel. From @BotFather. */
   telegramToken: string | null;

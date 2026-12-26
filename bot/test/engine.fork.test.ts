@@ -26,7 +26,6 @@ const URL_ = `http://127.0.0.1:${PORT}`;
 // Throwaway keys for a local fork. Not Anvil's own: those are public, and on the real chain bots sweep them.
 const OWNER = "0x00000000000000000000000000000000000000000000000000006b75726f6931";
 const EXECUTOR = "0x00000000000000000000000000000000000000000000000000006b75726f6932";
-const MON_USD = 0.0078;
 const BASE_FEE = 100n * 10n ** 9n;
 
 /** The fork fetches state from mainnet the first time it is touched, far slower than the engine would wait for a real node. */
@@ -39,6 +38,7 @@ const node = new Patient(URL_, 1000);
 const rpc = async (method: string, ...params: unknown[]) => (await must([node], [{ method, params }]))[0];
 let anvil: ReturnType<typeof spawn>;
 let contract: Hex;
+let monUsd: number;
 let clean: Hex;
 let snapshot: Snapshot;
 let dir: string;
@@ -77,6 +77,9 @@ before(async () => {
   await assert.rejects(ensureContract({ ...cfg, owner: ADDR.usdc }, [node], me, () => {}), /its owner cannot be changed/);
   await rpc("anvil_setBalance", privateKeyToAccount(EXECUTOR).address, hex(parseEther("2000")));
   snapshot = decodeScan(await rpc("eth_call", scanCall(ROUTES), "latest", LENS_OVERRIDE));
+  // Aave's getAssetPrice(WMON). A bid in MON only makes sense at the price of that block.
+  const ask = { to: ADDR.aaveOracle, data: "0xb3596f07" + ADDR.wmon.slice(2).padStart(64, "0") };
+  monUsd = Number(await rpc("eth_call", ask, "latest")) / 1e8;
   // The fork fetches state from mainnet the first time it is touched, which is slower than the engine allows.
   const warm = encodeTrade({ routeId: 2, kuruFirst: false, amountIn: snapshot.routes[2]!.sides[1].bestIn, minProfit: 1n, deadline: GAP_BLOCK + 99 });
   await node.batch([{ method: "eth_estimateGas", params: [{ from: privateKeyToAccount(EXECUTOR).address, to: contract, data: warm }] }]);
@@ -105,7 +108,7 @@ beforeEach(async () => {
     account: privateKeyToAccount(EXECUTOR),
     nodes: [node],
     sendNodes: [node, node],
-    prices: { usd: (t, x) => (t.toLowerCase() === ADDR.usdc.toLowerCase() ? Number(x) / 1e6 : null), monUsd: MON_USD },
+    prices: { usd: (t, x) => (t.toLowerCase() === ADDR.usdc.toLowerCase() ? Number(x) / 1e6 : t === ADDR.native ? (Number(x) / 1e18) * monUsd : null), monUsd },
     safety: new Safety(live, join(dir, "safety.json"), join(dir, "STOP")),
     ledger: new Ledger(dir, "trades"),
     rates: new WinRates(),
@@ -121,6 +124,7 @@ const head = async () => Number(await rpc("eth_blockNumber"));
 
 test("takes the gap, books the profit, takes the smaller one, then sees both are gone", async () => {
   const engine = await Engine.create(deps);
+  engine.auctions = false;
   assert.deepEqual(engine.routeNames, ROUTES.map((x) => x.name));
   const hash = await engine.onSnapshot(snapshot, BASE_FEE);
   assert.ok(hash, JSON.stringify(ledger()));
@@ -146,8 +150,22 @@ test("takes the gap, books the profit, takes the smaller one, then sees both are
   assert.equal(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE), null);
 });
 
+test("bids part of the gap in FastLane's auction and books what is left", async () => {
+  const engine = await Engine.create(deps);
+  assert.ok(engine.auctions, "the new contract can bid");
+  assert.ok(await engine.onSnapshot(snapshot, BASE_FEE), JSON.stringify(ledger()));
+  await engine.onHead(await head());
+  const [sent, result] = ledger();
+  assert.equal(sent.route, "MON auction");
+  assert.equal(result.won, true, JSON.stringify(result));
+  const kept = result.grossUsd / sent.gapUsd;
+  console.log(`gap $${sent.gapUsd.toFixed(3)}, bid $${sent.bidUsd.toFixed(3)}, kept $${result.grossUsd.toFixed(3)}, fee $${result.feeUsd.toFixed(3)}`);
+  assert.ok(Math.abs(kept - (1 - sent.bidUsd / sent.gapUsd)) < 0.02, `kept ${kept}`);
+});
+
 test("a rival gets there first: the trade reverts, the full fee is booked and three in a row make it rest", async () => {
   const engine = await Engine.create(deps);
+  engine.auctions = false;
   for (let i = 0; i < 3; i++) {
     await rpc("evm_setAutomine", false);
     assert.ok(await engine.onSnapshot({ ...snapshot, block: await head() }, BASE_FEE), JSON.stringify(ledger().at(-1)));
@@ -222,6 +240,7 @@ test("refuses to start with the wrong key, or the owner's key", async () => {
 
 test("retiring sends the profit and the leftover MON to the owner, and nothing anywhere else", async () => {
   const engine = await Engine.create(deps);
+  engine.auctions = false;
   assert.ok(await engine.onSnapshot(snapshot, BASE_FEE), JSON.stringify(ledger()));
   await engine.onHead(await head());
   const owner = privateKeyToAccount(OWNER).address;

@@ -6,6 +6,7 @@ import { ADDR } from "./config.ts";
 import type { Head } from "./feed.ts";
 import { Feed, FEEDS, moveNeeded, type FeedState } from "./forecast.ts";
 import type { Desk } from "./hunters.ts";
+import { BaseFees, MARKER_GAS } from "./ladder.ts";
 import { aaveTakes, bestTake, loanKey, type Loan, type LoanBook } from "./loans.ts";
 import { hex, must } from "./market.ts";
 import { exits } from "./plan.ts";
@@ -15,21 +16,24 @@ import type { Outcome } from "./shadow.ts";
  * Most large liquidations are taken in the same block as the price update that opens them, by bots that simply keep
  * trying: a failed try costs about a fifth of a cent. This does the same, but only when a try is worth its cost:
  *
- *   chance an update lands in the block we land in  x  chance it moves far enough  x  our share of the wins  x  profit
+ *   chance an update lands in the block we land in  x  chance it moves far enough  x  chance it pays the price we pay
+ *   x  our share of the wins  x  profit
+ *
+ * `ladder.ts` says which prices those are, and why each needs a marker in front.
  */
 
 /** Aave's LiquidationCall. */
 const TAKEN: Hex = "0xe413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286";
 
-/** Our share of the liquidations we had a try in the air for, until we know better. About ten rivals try for each. */
-const SHARE: readonly Rung[] = [{ share: 0, prior: 0.1 }];
+/** How often we are first when an update pays a price of ours, until we know better. */
+const SHARE: readonly Rung[] = [{ share: 0, prior: 0.5 }];
 /**
  * A try must be expected to earn this many times its cost: the chances are estimates and the budget is small. On 59 real
- * liquidations 10 covered more of the bonus than 1.5 at every budget.
+ * liquidations 10 was first more often than 20 or 40.
  */
 const MARGIN = 10;
-/** What Chainlink's nodes add to the base fee for their updates. A try must not pay more, or it lands in front of them. */
-const UPDATE_TIP = 2n * 10n ** 9n;
+/** Loans to try for at once. */
+const AT_ONCE = 3;
 
 /** Loans to keep a sale ready for. Each costs about two calls a minute. */
 const MAX_TARGETS = 20;
@@ -52,10 +56,19 @@ interface Target {
   planAt: number;
 }
 
+/** One transaction of a chain. */
+export interface Step {
+  /** null for a marker. */
+  sale: Outcome | null;
+  priceWei: bigint;
+}
+
 interface Try {
   block: number;
   user: string;
   real: boolean;
+  /** Chance that an update pays one of the prices we paid. */
+  covers: number;
 }
 
 export interface TriesState {
@@ -73,9 +86,9 @@ export class Forecaster {
   private readonly waits: number[];
   private targets = new Map<string, Target>();
   private tries: Try[] = [];
-  private bases: bigint[] = [];
+  readonly fees = new BaseFees();
   private planning = false;
-  private assumed: ((l: Loan) => { profitUsd: number; gas: bigint }) | null = null;
+  private assumed: ((l: Loan) => Outcome) | null = null;
 
   constructor(d: Desk, book: LoanBook, rates: WinRates, saved?: TriesState) {
     this.d = d;
@@ -100,14 +113,6 @@ export class Forecaster {
     this.waits.forEach((w, i) => (this.waits[i] = w * 0.99 + (i === k ? 0.1 : 0)));
   }
 
-  /** Total price per gas for a try: what an update sent in the last few blocks would pay, if that still gets in. */
-  price(baseFee: bigint): bigint {
-    this.bases = [...this.bases.slice(-3), baseFee];
-    const low = this.bases.reduce((a, b) => (a < b ? a : b)) + UPDATE_TIP;
-    const floor = baseFee + UPDATE_TIP / 4n;
-    return low > floor ? low : floor;
-  }
-
   /** The prepared sale for a loan that has just crossed its line, if there is one. */
   planFor(l: Loan): Outcome | null {
     return this.targets.get(loanKey(l))?.plan ?? null;
@@ -119,7 +124,7 @@ export class Forecaster {
   }
 
   /** For the backtest: takes this as every loan's sale instead of planning one. */
-  assume(sale: (l: Loan) => { profitUsd: number; gas: bigint }): void {
+  assume(sale: (l: Loan) => Outcome): void {
     this.assumed = sale;
   }
 
@@ -134,46 +139,70 @@ export class Forecaster {
   /** Call on every block. Sends the tries that are worth it. */
   async onHead(head: Head, spot: (symbol: string) => number): Promise<void> {
     this.onSpot(spot);
-    const priceWei = this.price(head.baseFee);
+    this.fees.onHead(head.number, head.baseFee, head.gasUsed);
     this.tries = this.tries.filter((t) => t.block > head.number - 10);
     this.choose();
     void this.plan(head.number).catch((e) =>
       this.d.ledger.write({ type: "error", where: "plan", message: String(e).slice(0, 200) }),
     );
 
-    const worth = [...this.targets.values()]
-      .filter((t) => t.plan || this.assumed)
-      .map((t) => ({ t, ...this.value(t, head.number, priceWei) }))
-      .filter((x) => x.expectedUsd > x.costUsd * MARGIN)
+    const near = [...this.targets.values()]
+      .filter((t) => t.plan)
+      .map((t) => ({ t, ...this.value(t, head.number) }))
+      .filter((x) => x.expectedUsd > 0)
       .sort((a, b) => b.expectedUsd - a.expectedUsd)
-      .slice(0, 3);
-    await Promise.all(
-      worth.map(async ({ t, chance, expectedUsd, costUsd }) => {
-        const hash = await this.d.blind(t.plan!, priceWei);
-        if (hash === "refused") return;
-        this.totals.tries++;
-        this.totals.costUsd += costUsd;
-        if (hash) this.totals.sent++;
-        this.tries.push({ block: head.number, user: t.loan.user.toLowerCase(), real: hash !== null });
-        this.d.ledger.write({
-          type: "try", block: head.number, user: t.loan.user, feed: t.feed.name, health: t.loan.health,
-          need: +(t.need * 1e4).toFixed(1), guess: +(t.feed.guess * 1e4).toFixed(1), spread: +(t.feed.spread * 1e4).toFixed(1),
-          chance: +chance.toFixed(4), expectedUsd: +expectedUsd.toFixed(4), costUsd: +costUsd.toFixed(5), ...(hash && { hash }),
-        });
-      }),
-    );
+      .slice(0, AT_ONCE);
+    if (near.length === 0) return;
+    const { chain, costUsd, covers } = this.build(near);
+    if (chain.length === 0) return;
+    const hash = await this.d.blind(chain);
+    if (hash === "refused") return;
+    this.totals.tries++;
+    this.totals.costUsd += costUsd;
+    if (hash) this.totals.sent++;
+    for (const { t, chance, expectedUsd } of near) {
+      const covered = covers.get(t);
+      if (!covered) continue;
+      this.tries.push({ block: head.number, user: t.loan.user.toLowerCase(), real: hash !== null, covers: covered });
+      this.d.ledger.write({
+        type: "try", block: head.number, user: t.loan.user, feed: t.feed.name, health: t.loan.health,
+        need: +(t.need * 1e4).toFixed(1), guess: +(t.feed.guess * 1e4).toFixed(1), spread: +(t.feed.spread * 1e4).toFixed(1),
+        chance: +chance.toFixed(4), expectedUsd: +expectedUsd.toFixed(4), costUsd: +costUsd.toFixed(5), steps: chain.length, covers: +covered.toFixed(2), ...(hash && { hash }),
+      });
+    }
   }
 
-  private value(t: Target, block: number, priceWei: bigint): { chance: number; expectedUsd: number; costUsd: number } {
+  /** Picks the prices to pay and the loans to try for at each, best value first, and puts them in the order they must go out. */
+  private build(near: { t: Target; expectedUsd: number; gas: bigint }[]): { chain: Step[]; costUsd: number; covers: Map<Target, number> } {
+    const wei = this.d.prices.monUsd / 1e18;
+    const rungs = this.fees.rungs().flatMap(({ priceWei, chance }) => {
+      const cost = (gas: bigint) => Number(gas * priceWei) * wei;
+      const sales = near.filter((x) => x.expectedUsd * chance > cost(x.gas) * MARGIN);
+      const costUsd = cost(MARKER_GAS + sales.reduce((s, x) => s + x.gas, 0n));
+      const expectedUsd = sales.reduce((s, x) => s + x.expectedUsd * chance, 0);
+      return sales.length > 0 && expectedUsd > costUsd * MARGIN ? [{ priceWei, chance, sales, costUsd, expectedUsd }] : [];
+    });
+    let left = Number(this.d.room()) * wei;
+    const picked = rungs
+      .sort((a, b) => b.expectedUsd / b.costUsd - a.expectedUsd / a.costUsd)
+      .filter((r) => r.costUsd <= left && ((left -= r.costUsd), true))
+      .sort((a, b) => (a.priceWei > b.priceWei ? -1 : 1));
+    const covers = new Map<Target, number>();
+    for (const { chance, sales } of picked) for (const { t } of sales) covers.set(t, (covers.get(t) ?? 0) + chance);
+    return {
+      chain: picked.flatMap(({ priceWei, sales }) => [{ sale: null, priceWei }, ...sales.map(({ t }) => ({ sale: t.plan, priceWei }))]),
+      costUsd: picked.reduce((s, r) => s + r.costUsd, 0),
+      covers,
+    };
+  }
+
+  /** What a try would earn on average if it paid exactly what the next update pays. */
+  private value(t: Target, block: number): { chance: number; expectedUsd: number; gas: bigint } {
     const all = this.waits.reduce((a, b) => a + b, 0);
     const lands = this.waits.reduce((s, w, i) => s + (w / all) * t.feed.lands(block + i + 1), 0);
     const chance = lands * t.feed.reaches(t.need);
-    const sale = this.assumed?.(t.loan) ?? { profitUsd: this.d.prices.usd(t.plan!.plan.token, t.plan!.profit) ?? 0, gas: t.plan!.gas };
-    return {
-      chance,
-      expectedUsd: chance * this.rates.rate("try", 0, undefined, SHARE) * sale.profitUsd,
-      costUsd: (Number(sale.gas * priceWei) / 1e18) * this.d.prices.monUsd,
-    };
+    const profitUsd = this.d.prices.usd(t.plan!.plan.token, t.plan!.profit) ?? 0;
+    return { chance, expectedUsd: chance * this.rates.rate("try", 0, undefined, SHARE) * profitUsd, gas: t.plan!.gas };
   }
 
   /** Healthy Aave loans that one update could take across the line. */
@@ -197,7 +226,7 @@ export class Forecaster {
       const key = loanKey(loan);
       const old = this.targets.get(key);
       if (!old) this.totals.targets++;
-      next.set(key, { loan, feed, need, plan: old?.plan ?? null, planAt: old?.planAt ?? 0 });
+      next.set(key, { loan, feed, need, plan: this.assumed?.(loan) ?? old?.plan ?? null, planAt: old?.planAt ?? 0 });
     }
     // The likeliest and largest first. The small constant ranks those that are still far off by size.
     const weight = (t: Target) => (t.feed.reaches(t.need) + 0.001) * t.loan.debtUsd;
@@ -254,7 +283,8 @@ export class Forecaster {
       if (before.has(user)) this.totals.near++;
       if (mine.length > 0) this.totals.covered++;
       if (won) this.totals.won++;
-      if (mine.some((t) => t.real)) this.rates.record("try", 0, won);
+      const covers = Math.max(0, ...mine.filter((t) => t.real).map((t) => t.covers));
+      if (covers > 0) this.rates.record("try", 0, won, undefined, covers);
       this.book.forget(user);
       this.d.ledger.write({
         type: "taken", block: head.number, user, by, bonusUsd: +(seized - repaid).toFixed(4), hash: l.transactionHash,

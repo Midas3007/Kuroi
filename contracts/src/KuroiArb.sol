@@ -22,6 +22,9 @@ import {IPoolManager, PoolKey, SwapParams} from "./interfaces/IUniswapV4.sol";
 ///      is held here: every step spends only what the step before it produced, and the first spends borrowed money
 ///      that must be paid back. It could still waste its own gas, or fire trades that hand future profit to someone
 ///      else, so revoke it at once if it leaks.
+///
+///      The same trades can also bid for the top of the block in FastLane's auction, see `fastLaneCall`. A bid is paid
+///      out of what its own trade earned, so it needs no money up front and a losing one costs only gas.
 contract KuroiArb {
     error Unauthorized();
     error Expired();
@@ -32,6 +35,8 @@ contract KuroiArb {
 
     /// @notice Every successful trade logs what it kept, so the bot can book results from receipts.
     event Profit(address indexed token, uint256 amount);
+    /// @notice A won auction: `sold` of the trade's profit in `token` went to pay `bid` MON. Follows a `Profit`.
+    event Bid(address indexed token, uint256 sold, uint256 bid);
     event ExecutorSet(address indexed executor);
     event RouterSet(address indexed router, bool allowed);
     event RouteSet(uint256 indexed id, address indexed market, address base, address wrapper, uint24 fee);
@@ -58,6 +63,8 @@ contract KuroiArb {
     uint8 internal constant KIND_MORPHO = 2;
     /// @dev The same without holding the v4 lock: v4 hops are off, but a router may go through v4 itself.
     uint8 internal constant KIND_MORPHO_DIRECT = 3;
+    /// @dev Not a plan: sells part of a profit to pay for a bid. Only `fastLaneCall` may start it.
+    uint8 internal constant KIND_SELL = 4;
 
     // Hop types. Each hop is: type (1) | token out (20) | the fields listed here.
     uint8 internal constant HOP_V4 = 0; // fee (3) | tick spacing (3)
@@ -78,6 +85,8 @@ contract KuroiArb {
     address public immutable wmon;
     IAavePool public immutable aave;
     IMorpho public immutable morpho;
+    /// @notice FastLane's auction contract.
+    address public immutable fastLane;
 
     struct Config {
         address owner;
@@ -89,6 +98,7 @@ contract KuroiArb {
         address wmon;
         address aave;
         address morpho;
+        address fastLane;
     }
 
     // Monad charges a cold read per 128-slot page, not per slot. The executor (slot 0) and all routes
@@ -121,6 +131,7 @@ contract KuroiArb {
         wmon = c.wmon;
         aave = IAavePool(c.aave);
         morpho = IMorpho(c.morpho);
+        fastLane = c.fastLane;
         _approve(c.usdc, c.accountCore, type(uint256).max);
         emit ExecutorSet(c.executor);
         for (uint256 i; i < initialRoutes.length; ++i) {
@@ -150,22 +161,72 @@ contract KuroiArb {
     ///         Morpho: market id (32) | borrower (20) | collateral to seize (16) | shares to repay (32) | hops
     fallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != executor) revert Unauthorized();
+        return _run(data);
+    }
+
+    /// @notice Called by FastLane's auction when it is our bid's turn. Runs one of the two calls above, sells some of the
+    ///         profit for MON and pays the bid. If anything fails the auction undoes all of it and moves on to the next bid.
+    /// @param sender Who sent the bid. FastLane passes this on truthfully.
+    /// @param bid    MON to pay.
+    /// @param data   [0:16] how much of the profit to sell | [16:18] length of the hops | hops | the call
+    function fastLaneCall(address sender, uint256 bid, bytes calldata data)
+        external
+        payable
+        returns (bool, bytes memory ret)
+    {
+        if (msg.sender != fastLane || sender != executor) revert Unauthorized();
+        uint256 sold = uint128(bytes16(data[0:16]));
+        uint256 end = 18 + uint16(bytes2(data[16:18]));
+        bytes calldata call = data[end:];
+        ret = _run(call);
+        // What was here before belongs to the payee, so neither the sale nor the bid may use more than this trade made.
+        if (sold > abi.decode(ret, (uint256))) revert Unprofitable();
+
+        address token = usdc;
+        if (bytes4(call[0:4]) == PLAN) {
+            token = address(bytes20(call[13:33]));
+        }
+        // Buying on v4 first leaves the profit in our Kuru account.
+        else if (call[5] != 0x01) {
+            accountCore.withdraw(accountCore.rootAccountIdOf(address(this)), usdc, sold, address(this));
+        }
+        uint256 got = sold;
+        if (token != address(0)) {
+            uint256 before = address(this).balance;
+            poolManager.unlock(abi.encodePacked(KIND_SELL, token, uint128(sold), data[18:end]));
+            got = address(this).balance - before;
+        }
+        if (got < bid) revert Unprofitable();
+        emit Bid(token, sold, bid);
+        if (token != address(0) && got > bid) emit Profit(address(0), got - bid);
+        (bool sent,) = msg.sender.call{value: bid}("");
+        if (!sent) revert TransferFailed();
+        return (true, ret);
+    }
+
+    function _run(bytes calldata data) internal returns (bytes memory) {
         if (data.length == 30 && bytes4(data[0:4]) == TRADE) {
             if (block.number > uint64(bytes8(data[22:30]))) revert Expired();
             return poolManager.unlock(data[4:22]);
         }
         if (data.length < 65 || bytes4(data[0:4]) != PLAN) revert BadCall();
         if (block.number > uint64(bytes8(data[4:12]))) revert Expired();
-        if (uint8(data[12]) == KIND_MORPHO_DIRECT) return abi.encode(_plan(data[12:]));
+        uint8 kind = uint8(data[12]);
+        if (kind == KIND_SELL) revert BadCall();
+        if (kind == KIND_MORPHO_DIRECT) return abi.encode(_plan(data[12:]));
         return poolManager.unlock(data[12:]);
     }
 
     /// @dev Only reachable while this contract holds the PoolManager lock: v4 always calls back the address that
-    ///      called `unlock`, and only `fallback` above does that.
+    ///      called `unlock`, and only the two functions above do that.
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         if (msg.sender != address(poolManager)) revert Unauthorized();
-        // A plan is never this short: its fixed part alone is 53 bytes.
-        if (data.length != 18) return abi.encode(_plan(data));
+        // Nothing else is ever this short: the fixed part of a plan is 53 bytes, and that of a sale 37.
+        if (data.length != 18) {
+            if (uint8(data[0]) != KIND_SELL) return abi.encode(_plan(data));
+            _hops(data[37:], address(bytes20(data[1:21])), uint128(bytes16(data[21:37])));
+            return "";
+        }
         Route memory r = _routes[uint8(data[0])];
         if (r.market == address(0)) revert UnknownRoute();
         uint256 amountIn = uint64(bytes8(data[2:10]));

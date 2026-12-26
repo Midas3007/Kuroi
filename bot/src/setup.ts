@@ -113,8 +113,9 @@ export async function ensureContract(
   // The bot turns its USDC into MON for gas, so the hosting money would be gone.
   if (cfg.costs.hostingWallet?.toLowerCase() === me) throw new Error("KUROI_HOSTING_WALLET must not be the bot's own wallet");
   const old = load<DeployedSplit>(cfg, "split.json");
-  if (old && cfg.replace && old.address.toLowerCase() === cfg.replace.toLowerCase() && !unchanged(old, cfg)) {
-    log(`replacing ${old.address}, because the shares or costs have changed. Its members are paid first`);
+  // The new ones have other addresses, so this happens once for each value.
+  if (old && cfg.replace && old.address.toLowerCase() === cfg.replace.toLowerCase()) {
+    log(`replacing ${old.address}${unchanged(old, cfg) ? " with the same shares" : ", because the shares or costs have changed"}. Its members are paid first`);
     await retire(cfg, nodes, account, Object.values(TOKENS), log, chainId, true);
   }
   const known = load<Deployed>(cfg, "contract.json");

@@ -211,7 +211,7 @@ test("never bids more than the fee cap, and expected value counts the fee in ful
 
 test("a liquidation bid stays small, and a capped bid still goes out", () => {
   const b = chooseBid({ ...MARKET, gapUsd: 600 }, new WinRates(), { ...LIMITS, maxFeeUsd: 100 }, LIQUIDATION_LADDER)!;
-  assert.ok(b.feeUsd < 30 && b.expectedUsd > 100);
+  assert.ok(b.feeUsd < 30 && b.expectedUsd > 60);
   const capped = chooseBid({ ...MARKET, gapUsd: 600 }, new WinRates(), { ...LIMITS, maxFeeUsd: 0.5 }, LIQUIDATION_LADDER)!;
   assert.ok(capped.feeUsd <= 0.5 && capped.feeUsd > 0.49 && capped.rung === 0);
   assert.equal(chooseBid({ ...MARKET, gapUsd: 600 }, new WinRates(), { ...LIMITS, maxFeeUsd: 0.0001 }, LIQUIDATION_LADDER), null);

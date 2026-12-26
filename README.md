@@ -49,11 +49,21 @@ it expects a try to earn more than it costs:
 - **When:** Chainlink's updates on Monad come on a beat, and the bot learns it.
 - **Where to:** the next answer follows the price on exchanges, which the bot reads from Binance's free public feed.
 - **What:** the sale is worked out beforehand, while the loan is still healthy.
+- **For how much:** a try only wins right behind the price update, so it pays exactly the same gas price. The bot sends a few at the
+  likeliest prices.
 - **How much:** at most `KUROI_DAILY_TRIES_USD` a day ($1), inside the daily loss limit. Each try names the storage it will touch,
   which nearly halves its gas.
 
 While only watching it does all this on paper, and logs every liquidation anyone makes with whether it would have been in
 the race. To replay it on past ones, run `pnpm liquidations --days 30`, `pnpm liqtiming`, then `pnpm backtest`.
+
+## FastLane's auction
+
+Many validators on Monad sell the first place in their blocks through [FastLane](https://www.fastlane.xyz). When a gap or an unsafe loan
+is open, the bot compares an ordinary transaction with a bid and sends the one with the better odds. The bid is part of what the trade
+earns, paid in the same transaction. If the bid loses, everything is undone and only gas is spent. It starts at a fifth of the profit for loans and
+two fifths for gaps, and learns from its own results. Contracts deployed before 26 December 2026 cannot bid; `KUROI_REPLACE` below moves to
+a new one.
 
 ## Nodes
 
@@ -159,7 +169,7 @@ Everything after that is shared. Good to know:
 - **A member can move their own share** to a new wallet with `changeWallet`. Nobody else can, so a lost wallet keeps its share until the
   shares are set anew.
 - **If one wallet cannot receive a token**, its part is set aside for it to `claim` and the others are paid as usual.
-- **To set new shares or costs**, change the settings and set `KUROI_REPLACE` to the address of the contract that shares the profit now. The bot
+- **To set new shares or costs, or to move to a newer trading contract**, set `KUROI_REPLACE` to the address of the contract that shares the profit now. The bot
   pays everyone what is there, keeps its gas, and deploys new contracts for about 1 MON.
 - **People are paid in the tokens that were earned**, mostly USDC and WMON, on Monad. Use wallets whose keys you hold. An exchange's deposit
   address may not credit them.

@@ -81,27 +81,58 @@ would share with faster bots, not an estimate of income.
 - The next answer can be seen coming on exchanges. Prices on Monad are no use for this. In a crash Kuru's MON book empties
   and Uniswap falls 1% behind, just when it matters.
 
-We replayed the minutes before each of the 59 through the same code, showing it only what was known at the time (`pnpm backtest`):
+**The order inside a block, 26 December.** A try only wins if it lands right behind the price update, and that follows rules we could
+check: the highest gas price goes first, and at the same price the highest gas *limit*. None of 1,229 pairs broke this. (Transactions
+through FastLane sit above it all, see below.)
 
-| Daily budget for tries | In the race for | Of $9,884 bonus | Cost of the tries |
-| - | - | - | - |
-| $1 (default) | 20 of 59 | $3,700 | $5.11 |
-| $2 | 23 of 59 | $3,912 | $7.11 |
-| $5 | 29 of 59 | $5,565 | $11.36 |
+- An update pays the base fee it last saw plus exactly 2 gwei, with a gas limit of 500,000. If it gets stuck, it is resent for exactly
+  1.2 times that. This explains all but 4 of 398 updates in busy blocks. One feed, `0xf8196f`, does neither and is left out.
+- The base fee follows a public formula, so the bot works out the next one from the block it just saw.
+- So a try has to pay *the same* price with a lower gas limit. More lands in front of the update and fails, less lands behind rivals.
+- In a crash the price of the next update is one of several. The bot sends a small ladder of tries at the likeliest ones, highest
+  first. An empty transaction with a gas limit of 499,999 goes ahead of them, so that they cannot run before their turn.
 
-That is with access lists, added on 25 December: a transaction that names the storage it will touch needs 40-51% less gas here. Without
-them $1 a day covered 15 of the 59 ($2,818).
+We replayed the minutes before each of the 59 through the same code (`pnpm backtest`), showing it only what was known at the time. This
+now includes random delays, transactions stuck behind each other, Monad's 10 MON reserve and the real place in the block:
+
+| Daily budget for tries | In the race | First in line | Bonus | Cost of the tries |
+| - | - | - | - | - |
+| One try at a time, as before | | 0.1 of 59 | $6 | about $4 |
+| $1 (default) | 11.7 of 59 | 2.1 | $171 | $6.02 |
+| $2 | 12.2 of 59 | 2.1 | $171 | $8.23 |
+| $5 | 14.0 of 59 | 3.2 | $585 | $11.65 |
+
+An earlier version of this page had $3,700 for $1 a day. That counted being in the right block as enough, and it is not.
 
 Read these with care:
 
-- "In the race" is not "won". It means a try of ours should have landed in the right block. About ten rivals try for each big one, so
-  the bot assumes it wins one in ten until its own results say otherwise.
+- They are averages of 20 runs. A few large loans make most of the money, so a real month can easily bring nothing.
 - The cost covers only the 2.5 minutes before liquidations that did happen. Tries for loans that recover cost extra.
-- The one setting we tuned (how picky to be) was tuned on these same 59.
+- The size of the ladder and how picky to be were tuned on these same 59, and rivals adapt.
 - They fell on 10 of 29 days, and 86% of the money on two of them. Most days will bring nothing.
+- Several wallets sending side by side would do better ($5 a day: about $1,000 with two). That is not built.
 
-Watch mode makes the tries on paper and logs who took each loan, which shows what they really cost and how often we would have been
-in the race. How often we would win can only be learned with real tries.
+Watch mode makes the tries on paper and logs who took each loan. How often we would win can only be learned with real tries.
+
+**Loans that stay open: FastLane's auction, 26 December.** Validators that run FastLane sell the top of their blocks. A bid is an ordinary
+transaction to its contract, which calls ours. Ours does the trade, sells part of the profit for MON, pays the bid and keeps the rest,
+or everything is undone. A losing bid costs only its gas, about a tenth of a cent.
+
+Of the 14 loans worth over $5 that stayed open for at least a block ($3,208), 13 could be read. Six went to ordinary transactions,
+which any bid beats. The other seven went through FastLane, for 16%, 73%, 74%, 89%, 93%, 95% and 133% of the bonus. The one for 16% was worth $1,141.
+
+| Bid, as part of the bonus | Ahead of | Left for us |
+| - | - | - |
+| 5% | 6 of 13 | $652 |
+| 20% | 7 of 13 | $1,462 |
+| 50% | 7 of 13 | $914 |
+| 80% | 9 of 13 | $422 |
+
+So the bot starts at a fifth and learns from its own results. This is the most that bid could have kept, for a bot that is always in time.
+We assume half of that. Without the one $1,141 loan the 20% row is $549.
+
+For price gaps it is far smaller. A bid of 40% would have been ahead in 17 of 48 blocks with the auction, for about $0.28 a day. The
+bot bids there too, because the code is the same and a losing bid is so cheap.
 
 ## 3. Signed quotes look thin so far
 
@@ -152,13 +183,14 @@ its nonce is a plain counter.
 ## 6. What is built and what is not
 
 Built: Kuru/v4 arbitrage, signed-quote arbitrage through KyberSwap, and Aave v3 and Morpho Blue liquidations, in one
-contract and one bot. Tested against real Monad state on local forks:
+contract and one bot, with bids in FastLane's auction for all three. Tested against real Monad state on local forks:
 
 - the full live path on a real $6.03 gap: the bot deploys its contract, trades, books the profit and sends it home;
 - eight real past liquidations, on both lenders, selling through v4, v3, Curve and Kuru;
-- a stolen executor key with a hostile router, market or pool cannot take profit held in the contract.
+- a stolen executor key with a hostile router, market or pool cannot take profit held in the contract;
+- bids through FastLane's real contract, for a loan and two gaps, won and lost.
 
-**Nothing has been deployed, and no transaction has been sent to any live network.**
+The bot has been live since 25 December 2026.
 
 Limits worth knowing:
 

@@ -34,7 +34,7 @@ export function deployData(owner: Address, executor: Address, payee: Address): H
     args: [
       {
         owner, executor, payee, poolManager: ADDR.poolManager, accountCore: ADDR.accountCore, usdc: ADDR.usdc,
-        wmon: ADDR.wmon, aave: ADDR.aavePool, morpho: ADDR.morpho,
+        wmon: ADDR.wmon, aave: ADDR.aavePool, morpho: ADDR.morpho, fastLane: ADDR.fastLane,
       },
       ROUTES.map((r) => ({ market: r.market, fee: r.key.fee, tickSpacing: r.key.tickSpacing, base: r.base, wrapper: r.wrapper })),
       [ADDR.kyberRouter],

@@ -5,10 +5,11 @@ import { Exchange } from "../src/exchange.ts";
 import type { Head } from "../src/feed.ts";
 import { below, Feed, moveNeeded } from "../src/forecast.ts";
 import { LiquidationHunter, type Desk } from "../src/hunters.ts";
+import { BaseFees } from "../src/ladder.ts";
 import type { Loan, LoanBook } from "../src/loans.ts";
 import { TOKENS as T } from "../src/plan.ts";
 import type { Outcome } from "../src/shadow.ts";
-import { Forecaster } from "../src/tries.ts";
+import { Forecaster, type Step } from "../src/tries.ts";
 
 const near = (a: number, b: number, by: number) => assert.ok(Math.abs(a - b) <= by, `${a} is not within ${by} of ${b}`);
 
@@ -68,16 +69,17 @@ const loan: Loan = { proto: "aave", user: "0x00000000000000000000000000000000000
 const sale = { plan: { token: T.usdc, body: { kind: "aave" } }, ok: true, profit: 200_000_000n, gas: 2_500_000n, reason: "0x" } as unknown as Outcome;
 
 function desk(extra: Partial<Desk> = {}) {
-  const calls: { priceWei: bigint }[] = [];
+  const calls: Step[][] = [];
   let mon = 0.01;
   const d = {
     prices: { monUsd: 0.0078, usd: (t: string, x: bigint) => (t === T.wmon ? (Number(x) / 1e18) * mon : Number(x) / 1e6), pretend: () => ({}) },
     ledger: { write: () => {} },
     log: () => {},
-    blind: async (_: Outcome, priceWei: bigint) => {
-      calls.push({ priceWei });
+    blind: async (chain: Step[]) => {
+      calls.push(chain);
       return null;
     },
+    room: () => 10n ** 18n,
     ...extra,
   } as unknown as Desk;
   return { d, calls, set: (x: number) => (mon = x) };
@@ -86,12 +88,13 @@ const book = {
   hot: [loan],
   weigh: () => [{ asset: T.wmon, collateralUsd: 7000, debtUsd: 0 }, { asset: T.usdc, collateralUsd: 0, debtUsd: 5000 }],
 } as unknown as LoanBook;
-const head = (number: number) => ({ number, baseFee: 100n * 10n ** 9n, bloom: null }) as Head;
+const G = 10n ** 9n;
+const head = (number: number) => ({ number, baseFee: 100n * G, gasUsed: 50e6, bloom: null }) as Head;
 
 test("tries only around the time an update is due, and only when it should reach the line", async () => {
   const { d, calls, set } = desk();
   const f = new Forecaster(d, book, new WinRates());
-  f.assume(() => ({ profitUsd: 200, gas: 2_500_000n }));
+  f.assume(() => sale);
   const spot = (x: number) => (s: string) => (s === "MONUSDT" ? x : 0);
   const price = (i: number) => 0.01 * (1 + 0.0004 * Math.sin(i));
   let b = 1000;
@@ -107,15 +110,44 @@ test("tries only around the time an update is due, and only when it should reach
   assert.equal(calls.length, 0, "the price is going the other way");
   for (let n = last + 190; n < last + 205; n++) await f.onHead(head(n), spot(price(19) * 0.9985));
   assert.ok(calls.length >= 3 && calls.length <= 8, `${calls.length} tries`);
-  assert.equal(calls[0]!.priceWei, 102n * 10n ** 9n, "what a price update pays, and not more");
+  assert.deepEqual(calls[0], [{ sale: null, priceWei: 102n * G }, { sale, priceWei: 102n * G }], "what a price update pays, with a marker in front");
 });
 
-test("the price of a try follows the lowest recent base fee, but always gets in", () => {
-  const f = new Forecaster(desk().d, book, new WinRates());
-  const g = 10n ** 9n;
-  assert.equal(f.price(100n * g), 102n * g);
-  assert.equal(f.price(101n * g), 102n * g);
-  assert.equal(f.price(110n * g), 1105n * 10n ** 8n);
+test("the next base fee, worked out for real blocks", () => {
+  // Mainnet blocks 127815056-127815063: base fee in gwei, gas in millions.
+  const real = [[133.883, 125], [134.433, 150], [137.812, 144.3], [140.612, 90.1], [137.162, 149.6], [140.589, 149.5], [144.093, 103.9], [142.169, 149.8]] as const;
+  const fees = new BaseFees();
+  // The rule remembers how unsteady the blocks before were, so a cold start is off by a little.
+  real.forEach(([base, gas], i) => {
+    if (i > 1) assert.ok(Math.abs(Number(fees.next()) / 1e9 / base - 1) < 0.015, `block ${i}: ${Number(fees.next()) / 1e9} for ${base}`);
+    fees.onHead(100 + i, BigInt(Math.round(base * 1e3)) * 10n ** 6n, gas * 1e6);
+  });
+  assert.equal(new BaseFees().next(), 100n * G, "never below Monad's minimum");
+});
+
+test("prices an update may pay: recent base fees plus 2 gwei, and 1.2 times those of updates that got stuck", () => {
+  const fees = new BaseFees();
+  let b = 0;
+  const at = (gwei: bigint, blocks: number) => {
+    for (let i = 0; i < blocks; i++) fees.onHead(++b, gwei * G, null);
+  };
+  at(100n, 30);
+  assert.deepEqual(fees.rungs().map((r) => r.priceWei), [102n * G], "one price while it is quiet");
+  at(120n, 20);
+  const rungs = fees.rungs();
+  assert.deepEqual(rungs.map((r) => r.priceWei), [(102n * G * 6n) / 5n, 122n * G], "102 no longer gets in, but comes back for a fifth more");
+  assert.ok(rungs[1]!.chance > rungs[0]!.chance);
+  near(rungs.reduce((s, r) => s + r.chance, 0), 0.95, 1e-9);
+});
+
+test("a chain keeps to its room, and drops the least likely prices first", async () => {
+  const { d, calls } = desk({ room: () => 4n * 10n ** 17n } as Partial<Desk>);
+  const f = new Forecaster(d, book, new WinRates());
+  for (let i = 0; i < 40; i++) f.fees.onHead(i + 1, (i < 30 ? 100n : 120n) * G, null);
+  const near = [{ t: { plan: sale, loan }, expectedUsd: 100, gas: sale.gas }];
+  const { chain } = (f as any).build(near);
+  assert.deepEqual(chain.map((x: Step) => x.priceWei), [122n * G, 122n * G]);
+  assert.equal(calls.length, 0);
 });
 
 test("a loan that goes under with a sale prepared is taken at once, and planned as usual if that is refused", async () => {

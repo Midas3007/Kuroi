@@ -30,7 +30,7 @@ export interface Plan {
 
 const n = (v: number | bigint, bytes: number) => numberToHex(v, { size: bytes });
 
-function encodeHop(h: Hop): Hex {
+export function encodeHop(h: Hop): Hex {
   const head = (type: number, ...rest: Hex[]) => concatHex([n(type, 1), h.to, ...rest]);
   switch (h.type) {
     case "v4":

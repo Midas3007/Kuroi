@@ -90,7 +90,8 @@ async function setup() {
     nodes: [node], historyNodes: [node], eventNodes: [node], prices, ledger: new Ledger(dir, "watch"), log: console.log,
     shadow: new Shadow([node], c.address), kyber: new Kyber(), head: () => now.block,
     fire: (kind, o) => engine.onOutcome(kind, o, now.block, 100n * GWEI),
-    blind: async (o, priceWei) => (await engine.onForecast(o, now.block, priceWei)) ?? "refused",
+    blind: async (chain) => (await engine.onForecast(chain, now.block)) ?? "refused",
+    room: () => engine.tryRoom(),
   };
   const nobody = "0x00000000000000000000000000000000000000b2";
   const book = new LoanBook([node], [node], prices, { block: now.block, aave: [BORROWER, nobody] });
@@ -110,7 +111,7 @@ async function settle(engine: Engine, block: number): Promise<void> {
 }
 
 test("finds the loan, sells the collateral, repays, and books the bonus", async () => {
-  const { cfg, contract, engine, now, desk, book, logs, rows } = await setup();
+  const { cfg, contract, prices, engine, now, desk, book, logs, rows } = await setup();
   await book.refresh();
   assert.deepEqual(book.hot.map((l) => l.user), [BORROWER]);
 
@@ -131,7 +132,10 @@ test("finds the loan, sells the collateral, repays, and books the bonus", async 
   assert.ok(result.grossUsd > 400);
   assert.ok(result.feeUsd < cfg.limits.maxLiquidationFeeUsd);
   const usdc = BigInt(await rpc("eth_call", { to: ADDR.usdc, data: `0x70a08231${contract.slice(2).padStart(64, "0")}` }, "latest"));
-  assert.ok(Math.abs(Number(usdc) / 1e6 - result.grossUsd) < 1, "the profit is in the contract");
+  // The bid was paid by selling a little more than it needed, and what that left over is in MON.
+  const mon = (Number(BigInt(await rpc("eth_getBalance", contract, "latest"))) / 1e18) * prices.monUsd;
+  assert.ok(mon > 0 && mon < 10, `$${mon} of MON`);
+  assert.ok(Math.abs(Number(usdc) / 1e6 + mon - result.grossUsd) < 1, "the profit is in the contract");
 });
 
 test("tries early: one before the price update costs a little, one in the same block takes the loan", async () => {
@@ -175,7 +179,8 @@ test("tries early: one before the price update costs a little, one in the same b
   assert.equal(early.won, false);
   assert.ok(early.feeUsd < 0.01, `$${early.feeUsd}`);
   assert.equal(safety.snapshot.failsInARow, 0);
-  assert.ok(Math.abs(safety.snapshot.triesUsd! - early.feeUsd) < 1e-9);
+  const spent = safety.snapshot.triesUsd!;
+  assert.ok(spent > early.feeUsd && spent < early.feeUsd * 1.5, "the try and the marker in front of it");
 
   const hit = await attempt(true);
   assert.equal(hit.won, true, logs());

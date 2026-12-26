@@ -78,8 +78,13 @@ export class Safety {
     const stop = this.stopped();
     if (stop) return stop;
     if (costUsd > this.leftUsd()) return "would pass the daily loss limit";
-    const budget = this.limits.dailyTriesUsd + REINVEST * Math.max(0, this.state.netUsd);
-    return (this.state.triesUsd ?? 0) + costUsd > budget ? "today's budget for tries is used up" : null;
+    return costUsd > this.leftForTriesUsd() ? "today's budget for tries is used up" : null;
+  }
+
+  /** How much more may go on tries today. */
+  leftForTriesUsd(): number {
+    const left = this.leftUsd();
+    return Math.min(left, this.limits.dailyTriesUsd + REINVEST * Math.max(0, this.state.netUsd) - (this.state.triesUsd ?? 0));
   }
 
   /** How much more may be lost today. */

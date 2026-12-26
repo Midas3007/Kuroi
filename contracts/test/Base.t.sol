@@ -16,6 +16,7 @@ abstract contract ForkBase is Test {
     address constant WMON = 0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A;
     address constant AAVE = 0x80F00661b13CC5F6ccd3885bE7b4C9c67545D585;
     address constant MORPHO = 0xD5D960E8C380B724a48AC59E2DfF1b2CB4a1eAee;
+    address constant FASTLANE = 0xD32EdF6642D917DbBE7B8BF8e5d6F5df6a9FFF58;
     IV4Quoter constant QUOTER = IV4Quoter(0xa222Dd357A9076d1091Ed6Aa2e16C9742dD26891);
 
     uint256 constant WETH = 0;
@@ -54,7 +55,9 @@ abstract contract ForkBase is Test {
         // As in production, the hot key deploys and the owner only appears as an address.
         vm.prank(executor);
         arb = new KuroiArb(
-            KuroiArb.Config(owner, executor, payee, POOL_MANAGER, ACCOUNT_CORE, USDC, WMON, AAVE, MORPHO), rs, routers
+            KuroiArb.Config(owner, executor, payee, POOL_MANAGER, ACCOUNT_CORE, USDC, WMON, AAVE, MORPHO, FASTLANE),
+            rs,
+            routers
         );
     }
 

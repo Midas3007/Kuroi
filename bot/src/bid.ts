@@ -33,14 +33,13 @@ export const LADDER: readonly Rung[] = [
 ];
 
 /**
- * Liquidations are a race to be first, not an auction: over 30 days winners gave up under 1% of the bonus in fees.
- * These guesses are for the ones still open a block after the price update, the only ones a public node can reach.
+ * For loans still open a block after the price update. Of 13 like that, 7 went to FastLane's auction (`fastlane.ts`), 4 to
+ * ordinary transactions that tipped next to nothing and 2 to ones that gave up 11% and 19%. Halved, as we are not always in time.
  */
 export const LIQUIDATION_LADDER: readonly Rung[] = [
-  { share: 0.002, prior: 0.1 },
-  { share: 0.01, prior: 0.25 },
-  { share: 0.04, prior: 0.35 },
-  { share: 0.1, prior: 0.4 },
+  { share: 0.002, prior: 0.12 },
+  { share: 0.02, prior: 0.15 },
+  { share: 0.12, prior: 0.19 },
 ];
 
 const PRIOR_WEIGHT = 6;
@@ -72,9 +71,10 @@ export class WinRates {
     return (t.wins + ladder[rung]!.prior * PRIOR_WEIGHT) / (t.tries + PRIOR_WEIGHT);
   }
 
-  record(route: string, rung: number, won: boolean, now = Date.now()): void {
+  /** @param weight How much of a try it was. A win always counts in full. */
+  record(route: string, rung: number, won: boolean, now = Date.now(), weight = 1): void {
     const t = this.faded(`${route}:${rung}`, now);
-    this.tallies.set(`${route}:${rung}`, { wins: t.wins + (won ? 1 : 0), tries: t.tries + 1, at: now });
+    this.tallies.set(`${route}:${rung}`, { wins: t.wins + (won ? 1 : 0), tries: t.tries + (won ? 1 : weight), at: now });
   }
 
   toJSON(): Record<string, Tally> {

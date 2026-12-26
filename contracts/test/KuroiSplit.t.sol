@@ -113,9 +113,7 @@ contract KuroiSplitTest is Test {
         uint256 all = uint256(first) + second;
         assertApproxEqAbs(usdc.balanceOf(me), all * a / split.totalParts(), 2);
         assertApproxEqAbs(usdc.balanceOf(ana), all * b / split.totalParts(), 2);
-        assertEq(
-            usdc.balanceOf(me) + usdc.balanceOf(ana) + usdc.balanceOf(ben) + usdc.balanceOf(address(split)), all
-        );
+        assertEq(usdc.balanceOf(me) + usdc.balanceOf(ana) + usdc.balanceOf(ben) + usdc.balanceOf(address(split)), all);
         assertLt(usdc.balanceOf(address(split)), 3);
     }
 
