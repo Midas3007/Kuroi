@@ -1,5 +1,5 @@
 import type { Address } from "viem";
-import type { SwitchName } from "./switches.ts";
+import type { Budget, SwitchName } from "./switches.ts";
 import type { DayState } from "./today.ts";
 
 /** Everything the panel shows. Plain values, so that nothing in here can reach the wallet or the contracts. */
@@ -26,6 +26,8 @@ export interface View {
   gasTarget: number | null;
   lossUsed: number;
   lossLimit: number;
+  /** The daily budget for early tries, and what it can be set to. null: not trading, or no early tries. */
+  budget: { usd: number; options: Budget[] } | null;
   today: DayState;
 }
 
@@ -54,7 +56,7 @@ export interface MoneyView {
   last: PaidOut | null;
 }
 
-export type Page = "main" | "today" | "money" | "problems" | "help" | "confirm";
+export type Page = "main" | "today" | "money" | "problems" | "help" | "confirm" | "budget" | "raise";
 export interface Button {
   text: string;
   callback_data: string;
@@ -78,6 +80,8 @@ export const money = (x: number) => {
   const text = Math.abs(x).toFixed(digits);
   return `${x < 0 && Number(text) !== 0 ? "-" : ""}$${text}`;
 };
+/** $1, and not $1.00. */
+export const dollars = (x: number) => (Number.isInteger(x) ? `$${x}` : money(x));
 const signed = (x: number) => (x > 0 ? `+${money(x)}` : money(x));
 const clock = (t: number) => `${new Date(t).toISOString().slice(11, 16)} UTC`;
 const date = (t: number | string) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
@@ -151,6 +155,7 @@ function mainPage(v: View): Screen {
     buttons: [
       trading,
       [...sw("liquidations"), ...sw("tries")],
+      v.budget ? [{ text: `Tries budget: ${dollars(v.budget.usd)} a day`, callback_data: "page:budget" }] : [],
       [...sw("dex"), ...sw("rfq")],
       [
         { text: "Today", callback_data: "page:today" }, { text: "Money", callback_data: "page:money" },
@@ -259,7 +264,8 @@ const HELP = [
   "DEX arb: buys on one exchange and sells on another",
   "RFQ quotes: uses KyberSwap prices that beat the market", "",
   "Pause all trading stops new trades. One already sent cannot be called back. Watching and the daily payout go on.", "",
-  "No button here can send money, change the shares or raise the loss limit.", "",
+  "Tries budget sets how much early tries may spend a day. The daily loss limit moves with it. Going up asks for a second tap.", "",
+  "No button here can send money or change the shares.", "",
   "/menu brings this panel to the bottom of the chat",
   "/pause stops trading",
   "Friends who share the profit can get alerts too. The link for them is under Money.", "",
@@ -279,7 +285,33 @@ function confirmPage(v: View, code: string): Screen {
   };
 }
 
-export function render(page: Page, v: View, m: MoneyView | null, code = ""): Screen {
+function budgetPage(b: NonNullable<View["budget"]>): Screen {
+  return {
+    text: [
+      "TRIES BUDGET", "",
+      "What early tries may spend each day. Most find nothing, so expect it to be spent on busy days.", "",
+      ...b.options.map((o) => `${dollars(o.usd)} a day: can lose up to ${dollars(o.lossUsd)} a day in all${o.usd === b.usd ? " (now)" : ""}`), "",
+      "Replayed on 59 big loans from last month, $1 won $171, $2 won $171 and $5 won $585. That is no promise.",
+    ].join("\n"),
+    buttons: [b.options.map((o) => ({ text: `${dollars(o.usd)}${o.usd === b.usd ? " (now)" : ""}`, callback_data: `budget:${o.usd}` })), BACK],
+  };
+}
+
+function raisePage(b: NonNullable<View["budget"]>, to: Budget, code: string): Screen {
+  return {
+    text: [
+      `RAISE TO ${dollars(to.usd)} A DAY?`, "",
+      `Early tries may then spend ${dollars(to.usd)} a day instead of ${dollars(b.usd)}, and Kuroi can lose up to ${dollars(to.lossUsd)} a day in all.`,
+    ].join("\n"),
+    buttons: [[{ text: `Yes, ${dollars(to.usd)} a day`, callback_data: `raise:${code}` }, { text: "Cancel", callback_data: "page:budget" }]],
+  };
+}
+
+/** @param raise The budget that is waiting for a second tap. */
+export function render(page: Page, v: View, m: MoneyView | null, code = "", raise: number | null = null): Screen {
+  if (page === "budget" && v.budget) return budgetPage(v.budget);
+  const to = v.budget?.options.find((o) => o.usd === raise);
+  if (page === "raise" && v.budget && to) return raisePage(v.budget, to, code);
   if (page === "today") return { text: [`TODAY · ${date(v.today.day)} (UTC)`, "", ...dayLines(v.today, v.live)].join("\n"), buttons: [BACK] };
   if (page === "money") return moneyPage(v, m);
   if (page === "problems") return problemsPage(v);

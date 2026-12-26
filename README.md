@@ -186,8 +186,10 @@ A panel with the day's result, gas, and a switch for each kind of trade. It work
 - **Switches and Pause** work at once and survive restarts. A trade that was already sent cannot be called back. Watching, and the daily
   payout with its gas refill, go on during a pause.
 - **Starting again** asks for a second tap. A loss limit that is used up stays used up until 00:00 UTC.
-- **It cannot** send money, or change the shares, the limits or who owns anything. Someone who takes over your Telegram account can switch
-  trading on and off, nothing more.
+- **Tries budget** sets what early tries may spend a day: $1, $2, $5 or what the settings say. The daily loss limit grows by as much. Going up asks
+  for a second tap, going down does not.
+- **It cannot** send money, or change the shares or who owns anything. Someone who takes over your Telegram account can switch
+  trading on and off and raise that budget to $5, nothing more.
 - **It writes to you** when it wins, pays out, runs low on gas, stops itself, sees no new blocks or comes back after being offline, and once
   a day with a summary. It cannot tell you that it is offline while it is: if "Updated" on the panel is old, it is.
 - **For each friend in `KUROI_SPLIT`:** they open the bot's link (shown under Money), press Start and send their wallet address. If it is one

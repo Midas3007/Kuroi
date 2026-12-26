@@ -34,7 +34,7 @@ import { Safety } from "../safety.ts";
 import { loadSettings } from "../settings.ts";
 import { ensureContract, ensureHelpers, executorAccount, retire, save } from "../setup.ts";
 import { Shadow } from "../shadow.ts";
-import { SWITCHES, Switches, type SwitchName } from "../switches.ts";
+import { budgets, SWITCHES, Switches, type SwitchName } from "../switches.ts";
 import { Telegram } from "../telegram.ts";
 import { Today } from "../today.ts";
 import { Forecaster, type TriesState } from "../tries.ts";
@@ -61,6 +61,12 @@ const SWEEP_LAG = 10;
 mkdirSync(cfg.dataDir, { recursive: true });
 const switches = new Switches(join(cfg.dataDir, "switches.json"));
 const safety = new Safety(cfg.limits, join(cfg.dataDir, "safety.json"), join(cfg.dataDir, "STOP"));
+/** Puts the budget that was picked in Telegram to work. One that is no longer offered gives way to the settings. */
+function useBudget(): void {
+  const b = budgets(cfg.limits).find((x) => x.usd === switches.triesUsd);
+  if (cfg.limits.dailyTriesUsd > 0) safety.setDaily(b?.lossUsd ?? cfg.limits.dailyLossUsd, b?.usd ?? cfg.limits.dailyTriesUsd);
+}
+useBudget();
 const today = new Today(join(cfg.dataDir, "today.json"));
 const alerts = new Alerts();
 const telegram = cfg.telegramToken === null ? null : new Telegram({
@@ -71,6 +77,12 @@ const telegram = cfg.telegramToken === null ? null : new Telegram({
     set: (name, on) => {
       switches.set(name, on);
       log(`telegram: ${name} switched ${on ? "on" : "off"}`);
+      return switches.saved;
+    },
+    budget: (usd) => {
+      switches.budget(usd);
+      useBudget();
+      log(`telegram: early tries may spend $${safety.daily.triesUsd} a day, daily loss limit $${safety.daily.lossUsd}`);
       return switches.saved;
     },
     pause: () => {
@@ -161,7 +173,7 @@ async function goLive(): Promise<void> {
     split = c.split;
     wallet = account.address;
     desk.shadow = new Shadow(nodes, c.address);
-    log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, profit ${c.split ? `shared between ${cfg.split!.length} wallets by ${c.split}` : "to the owner"} once a day, daily loss limit $${cfg.limits.dailyLossUsd}`);
+    log(`LIVE: contract ${c.address}, wallet ${account.address}, owner ${cfg.owner}, profit ${c.split ? `shared between ${cfg.split!.length} wallets by ${c.split}` : "to the owner"} once a day, daily loss limit $${safety.daily.lossUsd}, of it $${safety.daily.triesUsd} for early tries`);
     if (safety.snapshot.halted) log(`stopped: ${safety.snapshot.halted}. Start it again from Telegram, or set KUROI_RESUME to any new value`);
   } finally {
     starting = false;
@@ -232,7 +244,8 @@ function view(): View {
     restUntil: s.restUntil ?? 0, waitingFor, ready: engine !== null, paused: switches.paused,
     switches: Object.fromEntries(shown.map((x) => [x, switches.on(x)])) as Partial<Record<SwitchName, boolean>>,
     mon: engine?.mon ?? null, minMon: cfg.limits.minBalanceMon, gasTarget: split ? cfg.costs.gasTargetMon || null : null,
-    lossUsed: Math.max(0, cfg.limits.dailyLossUsd - safety.leftUsd()), lossLimit: cfg.limits.dailyLossUsd, today: today.state,
+    lossUsed: Math.max(0, safety.daily.lossUsd - safety.leftUsd()), lossLimit: safety.daily.lossUsd,
+    budget: live && shown.includes("tries") ? { usd: safety.daily.triesUsd, options: budgets(cfg.limits) } : null, today: today.state,
   };
 }
 
@@ -306,7 +319,7 @@ const desk: Desk = {
     // Only watching. The same budget applies, or the log would promise more than the bot could do.
     const day = new Date().toISOString().slice(0, 10);
     if (paper.day !== day) Object.assign(paper, { day, usd: 0 });
-    const left = Math.max(0, (cfg.limits.dailyTriesUsd - paper.usd) / prices.monUsd) || 0;
+    const left = Math.max(0, (safety.daily.triesUsd - paper.usd) / prices.monUsd) || 0;
     return left > Number(CHAIN_WEI) / 1e18 ? CHAIN_WEI : BigInt(Math.floor(left * 1e9)) * 10n ** 9n;
   },
   prepared: (l) => forecaster?.planFor(l) ?? null,

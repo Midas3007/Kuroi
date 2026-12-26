@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { Alerts, daily, money, paidText, paidToYou, render, type MoneyView, type View } from "../src/panel.ts";
-import { Switches } from "../src/switches.ts";
+import { budgets, Switches } from "../src/switches.ts";
+import { Safety } from "../src/safety.ts";
 import { Telegram } from "../src/telegram.ts";
 import { Today } from "../src/today.ts";
 
@@ -20,6 +21,7 @@ function view(over: Partial<View> = {}): View {
   return {
     now: NOW, live: true, blockAt: NOW, halted: null, blocked: null, restUntil: 0, waitingFor: null, ready: true, paused: false,
     switches: { liquidations: true, tries: true, dex: true, rfq: true }, mon: 240, minMon: 10, gasTarget: 300, lossUsed: 0.4, lossLimit: 2,
+    budget: { usd: 1, options: budgets({ dailyTriesUsd: 1, dailyLossUsd: 2 }) },
     today: {
       day: "2026-12-25", counts: { blocks: 48_790, rivals: 2, rivalUsd: 0.31, quotes: 979, tries: 40 }, under: ["aave::0x01"],
       gaps: { "MON v4>kuru": { n: 1, best: 0.2337 } }, won: 3, lost: 9, netUsd: 1.84, triesUsd: 0.08, errors: {}, seen: NOW,
@@ -38,7 +40,7 @@ test("the first page says what matters, and its buttons show the state", () => {
   for (const line of ["KUROI · LIVE · healthy", "Today: +$1.84 (3 won, 9 lost)", "Loss limit: $0.40 of $2.00 used", "Gas: 240 of 300 MON", "Updated 14:03 UTC"])
     assert.ok(text.split("\n").includes(line), `${line} is missing in:\n${text}`);
   assert.deepEqual(labels(view()), [
-    ["Pause all trading"], ["Liquidations: ON", "Early tries: ON"], ["DEX arb: ON", "RFQ quotes: ON"], ["Today", "Money", "Problems", "Help"],
+    ["Pause all trading"], ["Liquidations: ON", "Early tries: ON"], ["Tries budget: $1 a day"], ["DEX arb: ON", "RFQ quotes: ON"], ["Today", "Money", "Problems", "Help"],
   ]);
   // Watching only: there is nothing to pause, and it must not look like trading.
   const watch = view({ live: false, ready: false, mon: null });
@@ -46,7 +48,7 @@ test("the first page says what matters, and its buttons show the state", () => {
   assert.doesNotMatch(render("main", watch, null).text, /Loss limit|won/);
   assert.equal(labels(watch)[0]![0], "Liquidations: ON");
   // Strategies that the settings leave out have no switch.
-  assert.deepEqual(labels(view({ switches: { dex: false } }))[1], ["DEX arb: OFF"]);
+  assert.deepEqual(labels(view({ switches: { dex: false }, budget: null }))[1], ["DEX arb: OFF"]);
 });
 
 test("amounts are short, and tiny ones do not turn into zero or minus zero", () => {
@@ -94,8 +96,8 @@ test("every page fits in a Telegram message", () => {
   const v = view({ today: { ...view().today, errors }, halted: "x".repeat(100), blocked: "y".repeat(100), waitingFor: "z".repeat(200), mon: 1, blockAt: 1 });
   const shares = Array.from({ length: 50 }, (_, i) => ({ wallet: `0x${String(i).padStart(40, "0")}` as const, pct: 2 }));
   const last = { at: NOW, gasUsd: 1, hostingUsd: 1, sharedUsd: 1, to: Object.fromEntries(shares.map((s) => [s.wallet, 1000])) };
-  for (const p of ["main", "today", "money", "problems", "help", "confirm"] as const) {
-    const s = render(p, v, { ...MONEY, shares, last }, "0123456789ab");
+  for (const p of ["main", "today", "money", "problems", "help", "confirm", "budget", "raise"] as const) {
+    const s = render(p, v, { ...MONEY, shares, last }, "0123456789ab", 5);
     assert.ok(s.text.length <= 4096, `${p}: ${s.text.length}`);
     for (const b of s.buttons.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64);
   }
@@ -249,6 +251,11 @@ async function pretend(t: TestContext, members: string[] = []) {
           v = { ...v, switches: { ...v.switches, [name]: on } };
           return true;
         },
+        budget: (usd) => {
+          did.push(`budget:${usd}`);
+          v = { ...v, budget: { ...v.budget!, usd } };
+          return true;
+        },
         pause: () => {
           did.push("pause");
           v = { ...v, paused: true };
@@ -358,6 +365,63 @@ test("buttons switch, change the same message, and starting again needs a second
   await p.write(ME, "/pause");
   assert.equal(p.did.at(-1), "pause");
   assert.equal(p.last("sendMessage").text, "Paused. No new trades.");
+});
+
+test("the tries budget goes down at once, and up only with a second, recent tap", async (t) => {
+  const p = await pretend(t);
+  p.start();
+  await p.connect();
+  const keys = () => p.last("editMessageText").reply_markup.inline_keyboard;
+  await p.tap(ME, "page:budget");
+  assert.deepEqual(keys()[0].map((b: { text: string }) => b.text), ["$1 (now)", "$2", "$5"]);
+  await p.tap(ME, "budget:5");
+  assert.deepEqual(p.did, [], "asks first");
+  assert.match(p.last("editMessageText").text, /spend \$5 a day instead of \$1, and Kuroi can lose up to \$6 a day/);
+  const yes = keys()[0][0].callback_data;
+  assert.match(yes, /^raise:[0-9a-f]{12}$/);
+  await p.tap(ME, yes.replace("raise", "go"));
+  assert.deepEqual(p.did, [], "a yes to this is not a yes to trading");
+  await p.tap(ME, yes);
+  assert.deepEqual(p.did, ["budget:5"]);
+  assert.equal(p.last("answerCallbackQuery").text, "Early tries: $5 a day.");
+  await p.tap(ME, yes);
+  assert.deepEqual(p.did, ["budget:5"], "works once");
+
+  await p.tap(ME, "budget:2");
+  assert.deepEqual(p.did, ["budget:5", "budget:2"]);
+  for (const x of ["budget:2", "budget:100", "budget:-1", "budget:", "raise:", "raise:guess", "page:raise"]) await p.tap(ME, x);
+  await p.tap(STRANGER, "budget:1");
+  assert.equal(p.did.length, 2);
+  // A yes to trading again does not raise anything either.
+  await p.tap(ME, "pause");
+  await p.tap(ME, "page:confirm");
+  await p.tap(ME, keys()[0][0].callback_data.replace("go", "raise"));
+  assert.deepEqual(p.did.slice(2), ["pause"]);
+});
+
+test("the budget survives a restart, moves the loss limit along, and starts no trading by itself", () => {
+  const dir = temp();
+  const path = join(dir, "switches.json");
+  const limits = { dailyTriesUsd: 1, dailyLossUsd: 2, maxFailsInARow: 3 };
+  assert.deepEqual(budgets(limits), [{ usd: 1, lossUsd: 2 }, { usd: 2, lossUsd: 3 }, { usd: 5, lossUsd: 6 }]);
+  assert.deepEqual(budgets({ dailyTriesUsd: 3, dailyLossUsd: 4 }).map((b) => b.lossUsd), [4, 4, 4, 6], "never below the settings");
+  writeFileSync(path, JSON.stringify({ paused: false, off: ["rfq"] })); // from before there was a budget
+  const s = new Switches(path);
+  assert.deepEqual([s.triesUsd, s.on("rfq")], [null, false]);
+  s.budget(5);
+  assert.deepEqual([new Switches(path).triesUsd, new Switches(path).on("rfq")], [5, false]);
+
+  const safety = new Safety(limits, join(dir, "safety.json"), join(dir, "STOP"));
+  safety.recordTry(0.9);
+  assert.ok(safety.refuseTry(0.2));
+  safety.setDaily(6, 5);
+  assert.equal(safety.refuseTry(0.2), null);
+  assert.ok(Math.abs(safety.leftForTriesUsd() - 4.1) < 1e-9, "what was spent today still counts");
+  safety.setDaily(2, 1);
+  assert.ok(safety.refuseTry(0.2));
+  safety.record(-3, false);
+  safety.setDaily(6, 5);
+  assert.match(safety.refuse(0)!, /daily loss limit/, "a stop stays a stop");
 });
 
 test("a panel that was deleted is sent again", async (t) => {

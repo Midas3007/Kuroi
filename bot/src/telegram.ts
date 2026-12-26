@@ -1,17 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { isAddress } from "viem";
-import { NAMES, render, short, type MoneyView, type Page, type Screen, type View } from "./panel.ts";
+import { dollars, NAMES, render, short, type MoneyView, type Page, type Screen, type View } from "./panel.ts";
 import { save } from "./setup.ts";
 import { SWITCHES, type SwitchName } from "./switches.ts";
 
-/** All that a message or a button can do. There is no way from here to the wallet, the contracts or the limits. */
+/** All that a message or a button can do. There is no way from here to the wallet or the contracts. */
 export interface Controls {
   view: () => View;
   money: () => Promise<MoneyView>;
   /** Both return false when the change will not survive a restart. */
   set: (name: SwitchName, on: boolean) => boolean;
   pause: () => boolean;
+  /** Sets the daily budget for early tries to one of those in the view. */
+  budget: (usd: number) => boolean;
   /** Ends a pause, and a stop the bot made itself. */
   start: () => boolean;
 }
@@ -65,7 +67,8 @@ const MAX_WAITING = 300;
 /** Answers to people who are not the owner, per hour: for one person, and for all of them. */
 const ANSWERS = 10;
 const ANSWERS_ALL = 200;
-const PAGES: Page[] = ["main", "today", "money", "problems", "help", "confirm"];
+/** Those a button can open. The page that asks before raising the budget needs to know the amount first. */
+const PAGES: Page[] = ["main", "today", "money", "problems", "help", "confirm", "budget"];
 const PRIVATE = "This bot is private.";
 const HELLO = "Hi! This is Kuroi. Send me your Monad wallet address (it starts with 0x), the one that gets your share. "
   + "You will then get its alerts, payouts and a daily summary.\n\nOnly the address. Never send anyone a private key or a recovery phrase.";
@@ -102,7 +105,8 @@ export class Telegram {
   private name = "";
   private page: Page = "main";
   private shown = "";
-  private confirm = { code: "", until: 0 };
+  /** What a second tap is waited for: starting to trade, or with an amount, raising the budget to it. */
+  private confirm: { code: string; until: number; usd: number | null } = { code: "", until: 0, usd: null };
   private waiting: Waiting[] = [];
   private flushing = false;
   /** Drawings go one after the other, or an older one could arrive last and stay. */
@@ -354,6 +358,17 @@ export class Telegram {
     return `Paused. No new trades.${kept ? "" : LOST}`;
   }
 
+  private ask(usd: number | null): void {
+    this.confirm = { code: randomBytes(6).toString("hex"), until: Date.now() + CONFIRM_MS, usd };
+  }
+
+  /** Whether this is the second tap that was asked for. It works once. */
+  private confirmed(code: string, old: boolean): boolean {
+    const good = !old && code !== "" && code === this.confirm.code && Date.now() < this.confirm.until;
+    this.confirm = { code: "", until: 0, usd: null };
+    return good;
+  }
+
   /** Buttons say what they want, not "flip", so a double tap or an old panel cannot do the opposite. */
   private async tapped(q: NonNullable<Update["callback_query"]>, old: boolean): Promise<void> {
     const say = (text = "", alert = false) => this.call("answerCallbackQuery", { callback_query_id: q.id, text, show_alert: alert }).catch(() => null);
@@ -369,11 +384,26 @@ export class Telegram {
     if (what === "pause") answer = this.pause();
     else if (what === "page" && PAGES.includes(value as Page)) {
       this.page = value as Page;
-      if (value === "confirm") this.confirm = { code: randomBytes(6).toString("hex"), until: Date.now() + CONFIRM_MS };
+      if (value === "confirm") this.ask(null);
+    } else if (what === "budget") {
+      const b = this.controls.view().budget;
+      const usd = Number(value);
+      if (!b?.options.some((o) => o.usd === usd)) answer = "This is not part of the bot's settings.";
+      else if (usd > b.usd) {
+        this.page = "raise";
+        this.ask(usd);
+      } else {
+        this.page = "budget";
+        answer = usd === b.usd ? `It is already ${dollars(usd)} a day.` : `Early tries: ${dollars(usd)} a day.${this.controls.budget(usd) ? "" : LOST}`;
+      }
+    } else if (what === "raise") {
+      this.page = "budget";
+      const { usd } = this.confirm;
+      const good = usd !== null && this.confirmed(value, old);
+      answer = good ? `Early tries: ${dollars(usd)} a day.${this.controls.budget(usd) ? "" : LOST}` : "That was too long ago. Please tap it again.";
     } else if (what === "go") {
       this.page = "main";
-      const good = !old && value !== "" && value === this.confirm.code && Date.now() < this.confirm.until;
-      this.confirm = { code: "", until: 0 };
+      const good = this.confirm.usd === null && this.confirmed(value, old);
       answer = good ? `Trading is on.${this.controls.start() ? "" : LOST}` : "That was too long ago. Please tap it again.";
     } else if ((SWITCHES as readonly string[]).includes(what) && (value === "on" || value === "off")) {
       const name = what as SwitchName;
@@ -400,7 +430,7 @@ export class Telegram {
     if (this.link.owner === null) return;
     const money = this.page === "money" ? await this.controls.money().catch(() => null) : null;
     const friends = this.wallets.length > 0 && { connected: Object.keys(this.link.members), invite: `https://t.me/${this.name}` };
-    const s: Screen = render(this.page, this.controls.view(), money && { ...money, ...friends }, this.confirm.code);
+    const s: Screen = render(this.page, this.controls.view(), money && { ...money, ...friends }, this.confirm.code, this.confirm.usd);
     const body = { chat_id: this.link.owner, text: s.text, reply_markup: { inline_keyboard: s.buttons } };
     const same = JSON.stringify(s);
     if (!fresh && this.link.panel !== null) {

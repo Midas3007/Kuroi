@@ -38,7 +38,7 @@ export class Safety {
   private state: State;
   /** Set while the state cannot be written. Trading on would forget losses at the next restart. */
   private unsaved = false;
-  private readonly limits: SafetyLimits;
+  private limits: SafetyLimits;
   private readonly statePath: string;
   private readonly stopFile: string;
 
@@ -54,6 +54,15 @@ export class Safety {
 
   get snapshot(): Readonly<State> {
     return this.state;
+  }
+
+  get daily(): { lossUsd: number; triesUsd: number } {
+    return { lossUsd: this.limits.dailyLossUsd, triesUsd: this.limits.dailyTriesUsd };
+  }
+
+  /** What was already lost or spent today still counts, and a stop stays a stop. */
+  setDaily(lossUsd: number, triesUsd: number): void {
+    this.limits = { ...this.limits, dailyLossUsd: lossUsd, dailyTriesUsd: triesUsd };
   }
 
   /** What keeps every trade back until a person does something, or null. */
