@@ -163,6 +163,33 @@ test("bids part of the gap in FastLane's auction and books what is left", async 
   assert.ok(Math.abs(kept - (1 - sent.bidUsd / sent.gapUsd)) < 0.02, `kept ${kept}`);
 });
 
+test("a list made while there was no gap is good enough to take one unchecked", async () => {
+  const first = await Engine.create(deps);
+  first.auctions = false;
+  const now = await head();
+  assert.ok(await first.onSnapshot({ ...snapshot, block: now }, BASE_FEE), first.lastSkip);
+  while (!first.idle) await first.onHead(await head());
+  // Somebody took the gap. Now the same trade loses money, which is how a list is normally made.
+  const e = await Engine.create(deps);
+  const key = "2:false";
+  const lists = (e as unknown as { ready: Map<string, { gas: bigint }> }).ready;
+  for (let b = await head(); !lists.has(key); b++) await e.prepare(b);
+  await reset();
+  await rpc("evm_mine");
+  const f = await Engine.create(deps);
+  f.auctions = false;
+  (f as unknown as { ready: typeof lists }).ready.set(key, lists.get(key)!);
+  const at = await head();
+  const hash = await f.onSnapshot({ ...snapshot, block: at }, BASE_FEE);
+  assert.ok(hash, f.lastSkip);
+  while (!f.idle) await f.onHead(at + 1);
+  const won = ledger().at(-1);
+  const need = BigInt((await rpc("eth_getTransactionReceipt", hash)).gasUsed);
+  console.log(`# limit ${lists.get(key)!.gas}, used ${need}, list from a losing trade`);
+  assert.equal(won.won, true);
+  assert.ok((need * 13n) / 10n < lists.get(key)!.gas, "plenty to spare");
+});
+
 test("a rival gets there first: the trade reverts, the full fee is booked and three in a row make it rest", async () => {
   const engine = await Engine.create(deps);
   engine.auctions = false;

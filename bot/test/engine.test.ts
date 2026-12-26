@@ -151,6 +151,57 @@ test("a gap is checked in one trip, and the access list makes it cheaper", async
   assert.equal(chain.sent[0]!.list, 1);
 });
 
+/** Lets the engine make the gas lists of every pair, as it does in its first 70 blocks. */
+async function prepared(): Promise<Engine> {
+  const e = await Engine.create(deps);
+  for (let b = 1; b <= 5 * 2 * ROUTES.length; b++) await e.prepare(b);
+  chain.rounds = 0;
+  chain.asked.clear();
+  return e;
+}
+
+test("with a list at hand, a trade leaves before any node is asked", async () => {
+  const e = await prepared();
+  const going = e.onSnapshot(gaps(100, { 0: 900_000n }), BASE, Date.now() - 40);
+  assert.equal(chain.rounds, 0);
+  assert.ok(await going);
+  assert.equal(chain.sent[0]!.list, 1);
+  assert.equal(chain.sent[0]!.gas, 1_325_000n, "a quarter more than it used, and 700,000 for what a losing trade never gets to");
+  assert.ok(e.lastSendMs >= 40 && e.lastSendMs < 500, `counts from when the block arrived: ${e.lastSendMs}`);
+});
+
+test("a list can come from a trade that would have lost money", async () => {
+  const e = await prepared();
+  assert.ok(await e.onSnapshot(gaps(100, { 3: 2_000_000n }), BASE));
+  assert.equal(chain.sent[0]!.gas, 700_001n);
+});
+
+test("a gap that is not real costs one try, then rests ever longer", async () => {
+  const e = await prepared();
+  for (let b = 100; b < 400; b++) {
+    await e.onSnapshot(gaps(b, { 3: 2_000_000n }), BASE);
+    await new Promise((ok) => setTimeout(ok, 3));
+    // Each lands at once and fails.
+    chain.sent.forEach((x, i) => chain.landed.set(x.hash, { block: b, ok: false }));
+    chain.count = chain.sent.length;
+    await e.onHead(b);
+  }
+  assert.ok(chain.sent.length >= 2 && chain.sent.length <= 9, `sent ${chain.sent.length} in 300 blocks`);
+});
+
+test("keeps making lists, but rarely once it has them all", async () => {
+  const e = await prepared();
+  const calls: number[] = [];
+  const real = node.batch;
+  node.batch = (c: { method: string }[]) => (c[0]!.method === "eth_createAccessList" && calls.push(1), real(c));
+  try {
+    for (let b = 1000; b < 2000; b++) await e.prepare(b);
+  } finally {
+    node.batch = real;
+  }
+  assert.ok(calls.length >= 14 && calls.length <= 15, `${calls.length} in 1,000 blocks`);
+});
+
 test("trades without a list when no node can make one", async () => {
   chain.lists = false;
   const e = await Engine.create(deps);

@@ -167,6 +167,7 @@ async function goLive(): Promise<void> {
       onLanded: (r) => {
         if (r.lane === "try") forecaster?.onLanded(r.blocksWaited);
         today.landed(r);
+        if (r.lane === "trade") log(`${r.won ? "won " : "lost"} ${r.route}  $${r.grossUsd.toFixed(4)}, gas $${r.feeUsd.toFixed(4)}, landed ${r.blocksWaited} blocks after the one it was for`);
         if (r.won && r.lane !== "payout") alerts.won(r.route, r.grossUsd - r.feeUsd);
       },
     });
@@ -443,8 +444,8 @@ async function scanHead(head: Head): Promise<void> {
   const snapshot: Snapshot = { block: head.number, timestamp: head.timestamp, routes: ROUTES.map((_, i) => latest[i]!.route) };
   let unsent = "";
   if (engine && cfg.strategies.has("dex") && head.number === newest) {
-    const hash = await engine.onSnapshot(snapshot, head.baseFee);
-    if (hash) log(`sent ${hash}`);
+    const hash = await engine.onSnapshot(snapshot, head.baseFee, head.at);
+    if (hash) log(`sent ${hash}, ${engine.lastSendMs} ms after the block`);
     else unsent = engine.lastSkip;
   }
   record(snapshot, head, ms, unsent);
@@ -458,7 +459,7 @@ async function readChanges(head: Head, due: number[], loans: ReturnType<LoanBook
   const req = bundle([...scan, ...(withPrices ? [prices.request()] : []), ...(loans?.reads ?? [])], hex(head.number));
   // The node we ask can be a moment behind the one that announced the block.
   for (let i = 0; i < 6; i++) {
-    const r = await fastest(nodes, req, { hedgeMs: !engine ? WATCH_HEDGE_MS : urgent ? 0 : CALM_HEDGE_MS }).catch(() => null);
+    const r = await fastest(nodes, req, { first: feed.lineOf(head.from), hedgeMs: !engine ? WATCH_HEDGE_MS : urgent ? 0 : CALM_HEDGE_MS }).catch(() => null);
     if (typeof r === "string") {
       const res = unbundle(r);
       if (due.length > 0) {
@@ -579,7 +580,10 @@ const feed = new HeadRace(cfg.ws, (head) => {
     background("taken", forecaster.onTaken(head, contract));
   }
   background("scan", scanHead(head));
-  if (engine) background("settle", engine.onHead(head.number, head.baseFee));
+  if (engine) {
+    background("settle", engine.onHead(head.number, head.baseFee));
+    if (cfg.strategies.has("dex")) background("prepare", engine.prepare(head.number));
+  }
   if (!started) {
     started = true;
     background("loans", startLoans(head.number));

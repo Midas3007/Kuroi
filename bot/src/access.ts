@@ -9,12 +9,13 @@ export interface Access {
 
 /**
  * Asks a node which storage a transaction touches. Naming it in the transaction halves our gas: Monad charges about 8,000
- * for each page read by surprise and about 2,000 for one that was announced. Throws if the transaction would revert.
+ * for each page read by surprise and about 2,000 for one that was announced. Throws if the transaction would revert,
+ * unless `evenIfReverted` is set. Then the answer only covers what it did until then.
  */
 export async function accessList(
   nodes: Endpoint[],
   tx: object,
-  opts: FastestOptions = {},
+  opts: FastestOptions & { evenIfReverted?: boolean } = {},
   pretend?: object,
 ): Promise<Access> {
   const params = pretend ? [tx, "latest", pretend] : [tx, "latest"];
@@ -23,6 +24,6 @@ export async function accessList(
     gasUsed: Hex;
     error?: string;
   };
-  if (r.error) throw new Error(r.error);
+  if (r.error && !(opts.evenIfReverted && r.accessList)) throw new Error(r.error);
   return { list: r.accessList, gas: BigInt(r.gasUsed) };
 }

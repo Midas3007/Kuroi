@@ -38,6 +38,15 @@ const GAS_MARGIN_PCT = 108n;
  * 12% more. Room costs little without a tip, and running out loses a trade that was won.
  */
 const LISTED_MARGIN_PCT = 125n;
+/**
+ * On top of that for a list made before there was a gap. That trade stops as soon as it sees it would lose money, and a real gap
+ * reaches further into the book. On a real $6 gap the losing trade used 296,000 and the winning one 676,000, on the same list.
+ */
+const UNFINISHED_GAS = 700_000n;
+/** Blocks between two rounds of making lists, one pair and direction at a time: each list is about 5 minutes old at most. */
+const LIST_EVERY = 70;
+/** Size of the trade a list is made for, in USDC units. Large enough to touch what a typical gap does. */
+const LIST_SIZE = 1_000_000_000n;
 /** Monad's cap on gas spend in flight, once an account already has a transaction in the last 3 blocks. */
 const RESERVE_WEI = 10n * 10n ** 18n;
 const RESERVE_BLOCKS = 3;
@@ -148,9 +157,15 @@ export class Engine {
   auctions = false;
   /** Why the last opportunity was not sent, or "" if the last snapshot had none. */
   lastSkip = "";
+  /** How long after the block it answers the last trade left, in ms. */
+  lastSendMs = 0;
+  /** When the newest block arrived. */
+  private seenAt = 0;
   /** Lanes with a transaction being prepared. */
   private readonly busy = new Set<Lane>();
   private readonly coolOff = new Map<string, { until: number; wait: number }>();
+  /** Gas lists and limits made ahead of time, by route and direction. */
+  private readonly ready = new Map<string, { list: AccessList; gas: bigint }>();
   /** What was sent lately, for the 10 MON limit. */
   private recent: Sent[] = [];
   private settling = false;
@@ -230,8 +245,30 @@ export class Engine {
     return [...this.enabled].map((i) => ROUTES[i]!.name);
   }
 
-  /** Call with every fresh snapshot. Returns the transaction hash if one was sent. */
-  async onSnapshot(s: Snapshot, baseFeeWei: bigint): Promise<Hex | null> {
+  /**
+   * Makes the gas list of one route and direction, so that a gap there can be answered without asking a node again. Call on
+   * every block: it takes the next one when it is time.
+   */
+  async prepare(block: number): Promise<void> {
+    const all = [...this.enabled].flatMap((id) => [{ id, kuruFirst: true }, { id, kuruFirst: false }]);
+    // After a start there is nothing yet, so the first round goes quicker.
+    const every = this.ready.size < all.length ? 5 : LIST_EVERY;
+    if (block % every !== 0) return;
+    const { id, kuruFirst } = all[Math.floor(block / every) % all.length]!;
+    const key = `${id}:${kuruFirst}`;
+    const cap = BigInt(Math.floor(this.d.live.maxTradeUsd * 1e6));
+    const data = encodeTrade({ routeId: id, kuruFirst, amountIn: LIST_SIZE < cap ? LIST_SIZE : cap, minProfit: 1n, deadline: block + 1000 });
+    const tx = { from: this.d.account.address, to: this.d.live.contract, data };
+    const { list, gas } = await accessList(this.d.nodes, tx, { hedgeMs: 400, timeoutMs: 4000, evenIfReverted: true });
+    this.ready.set(key, { list, gas: (gas * LISTED_MARGIN_PCT) / 100n + UNFINISHED_GAS });
+  }
+
+  /**
+   * Call with every fresh snapshot. Returns the transaction hash if one was sent.
+   * @param at When the block arrived.
+   */
+  async onSnapshot(s: Snapshot, baseFeeWei: bigint, at = Date.now()): Promise<Hex | null> {
+    this.seenAt = at;
     this.baseFee = baseFeeWei;
     this.lastSkip = this.d.refuse?.("dex") ?? (this.free("arb") ? "" : "the last trade has not landed yet");
     if (this.lastSkip) return null;
@@ -247,17 +284,32 @@ export class Engine {
       for (const g of gaps.slice(0, 3)) {
         const r = await this.tryTrade(g, s.block, baseFeeWei);
         if (r !== "failed") {
-          this.coolOff.delete(key(g));
+          if (!this.ready.has(key(g))) this.coolOff.delete(key(g));
           if (r === "small") continue;
           return r;
         }
-        const wait = Math.min((this.coolOff.get(key(g))?.wait ?? COOL_OFF[0] / 2) * 2, COOL_OFF[1]);
-        this.coolOff.set(key(g), { until: s.block + wait, wait });
+        this.rest(key(g), s.block);
       }
       return null;
     } finally {
       this.busy.delete("arb");
     }
+  }
+
+  /** Runs a trade that has already left on the block it was meant for. */
+  private async wasReal(key: string, tx: object, block: number): Promise<void> {
+    try {
+      await this.simulate(tx, block);
+      this.coolOff.delete(key);
+    } catch (e) {
+      if (/revert|out of gas/i.test((e as Error).message)) this.rest(key, block);
+    }
+  }
+
+  /** Leaves a gap alone for a while, longer each time in a row. */
+  private rest(key: string, block: number): void {
+    const wait = Math.min((this.coolOff.get(key)?.wait ?? COOL_OFF[0] / 2) * 2, COOL_OFF[1]);
+    this.coolOff.set(key, { until: block + wait, wait });
   }
 
   private skip(block: number, route: string, why: string, extra: object = {}): null {
@@ -278,6 +330,18 @@ export class Engine {
     // A losing transaction costs as much as a winning one, so once included any profit beats a revert.
     const data = encodeTrade({ routeId: g.id, kuruFirst: g.kuruFirst, amountIn, minProfit: 1n, deadline: block + LIFETIME });
     const tx = { from: account.address, to: live.contract, data };
+
+    // To be in the next block, a transaction has to leave within about 120 ms of this one, and asking a node again takes half of
+    // that. The prices are from this very block, so with a list at hand the trade goes out unchecked. Being wrong costs a
+    // tenth of a cent, and the check that runs meanwhile keeps a gap that is not real from being tried again and again.
+    const key = `${g.id}:${g.kuruFirst}`;
+    const ready = this.ready.get(key);
+    if (ready && amountIn === g.side.bestIn) {
+      const usd = Number(g.side.bestProfit) / 1e6;
+      const hash = await this.bidAndSend("dex", "arb", route, block, data, ready.gas, baseFeeWei, usd, { token: ADDR.usdc, amount: g.side.bestProfit }, live.maxFeeUsd, ready.list);
+      if (hash) void this.wasReal(key, tx, block);
+      return hash ?? (this.lastSkip === NOT_WORTH_IT ? "small" : null);
+    }
 
     // A gap often lasts a single block, so everything still unknown is asked at once.
     const always = this.d.privateNode;
@@ -470,8 +534,8 @@ export class Engine {
   }
 
   /** Runs the transaction. Returns the profit; throws if it would revert. */
-  private async simulate(tx: object): Promise<bigint> {
-    const r = await fastest(this.d.nodes, { method: "eth_call", params: [tx, "latest"] }, { always: this.d.privateNode });
+  private async simulate(tx: object, block?: number): Promise<bigint> {
+    const r = await fastest(this.d.nodes, { method: "eth_call", params: [tx, block === undefined ? "latest" : hex(block)] }, { always: this.d.privateNode });
     return BigInt(r as Hex);
   }
 
@@ -533,6 +597,7 @@ export class Engine {
         }),
       ),
     );
+    const ms = Date.now() - this.seenAt;
     const fates = await this.broadcastAll(raws);
     const hashes: (Hex | null)[] = [];
     // Last first, as a nonce is only free again when nothing behind it is in use.
@@ -541,7 +606,8 @@ export class Engine {
       const { accepted, hash, errors } = fates[i]!;
       if (accepted) {
         sent.hashes.push(hash);
-        this.d.ledger.write({ type: "sent", block: o.block, route: o.route, hash, nonce: sent.nonce, gasLimit: o.gasLimit, ...o.note });
+        this.d.ledger.write({ type: "sent", block: o.block, route: o.route, hash, nonce: sent.nonce, gasLimit: o.gasLimit, ...(o.lane === "arb" && { ms }), ...o.note });
+        if (o.lane === "arb") this.lastSendMs = ms;
       } else {
         // With a later transaction behind it, the nonce has to be used: replace it at the next block.
         if (!this.nonces.release(sent.nonce)) {

@@ -41,10 +41,16 @@ export class Line {
     this.url = url;
   }
 
+  readonly waitMs = 0;
+
+  get resting(): boolean {
+    return this.socket?.readyState !== WebSocket.OPEN;
+  }
+
   /** Sends the calls in order. Throws `RpcRefused` when nothing was sent, and another error when no answer came in time. */
   async batch(calls: RpcCall[], timeoutMs = 3000): Promise<RpcResult[]> {
     const ws = this.socket;
-    if (ws?.readyState !== WebSocket.OPEN) throw new RpcRefused(`${host(this.url)}: not connected`);
+    if (!ws || this.resting) throw new RpcRefused(`${host(this.url)}: not connected`);
     const ids = calls.map(() => this.id++);
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -106,6 +112,11 @@ export class HeadRace {
   stop(): void {
     this.stopped = true;
     for (const s of this.sockets) s.close();
+  }
+
+  /** The open connection to the node that sent this block, which is sure to know it already. */
+  lineOf(from: string): Line | null {
+    return this.lines.find((l) => host(l.url) === from) ?? null;
   }
 
   private open(line: Line, attempt: number): void {

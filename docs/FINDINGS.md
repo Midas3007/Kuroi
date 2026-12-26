@@ -151,6 +151,28 @@ inside it. 1inch and 0x need API keys and are not connected.
   hours), 68 gaps against v4 were worth more than gas, $4.27 in all. Kuru offered $2.13 of that in the same blocks, so Crystal
   adds $2.14, for someone who wins every one. Most were gone within a block. No gap against Kuru was found after 216 Kuru trades.
 
+**How fast a bid has to be (measured from the host on 26 December 2026).** The bot sent itself 78 empty transactions, at set times
+after a block arrived. One that lands in the next block competes for the gap; one block later the gap is usually gone.
+
+| Left this long after the block | Landed in the next block |
+|---|---|
+| 0 to 120 ms, to all nodes at once | 33 of 36 |
+| 160 ms | 4 of 6 |
+| 200 ms | 2 of 6 |
+
+Through one node only, at 0 ms: rpc2, rpc3 and Monad's own node 6 of 6 each, rpc 5 of 6, rpc1 3 of 6. Six tries each is a small sample.
+
+- The bot's first bid, for a $0.43 gap, came a block late. About 20 rival bids were in the block before it. Its second, for
+  $9.82, was in time and lost: rivals bid up to 1,460 MON where the whole gap was worth about 1,130 to us.
+- The nodes drop a quiet web connection, and a question over the block feed's open one takes 8-25 ms from the host against 28-55
+  ms. Prices are now read over it first, and every transaction goes out over all five as well as over the web.
+- The bot used to run each trade once more before sending. Now it keeps a gas list for each pair and direction, renewed about
+  every 5 minutes, and sends at once. The trade is then checked on the same block, and if it was not real that gap rests.
+- A list comes from a trade that would lose money, which stops early: 296,000 gas against 676,000 for the winning one on
+  a real $6 gap. So 700,000 is added, for about $0.0006.
+- Monad's own feed (`monadNewHeads`) is no faster than the ordinary one: 1 ms at the median over 114 blocks.
+- Larger trades would not have helped. Without the $2,000 limit the $9.82 gap was worth $10.10, and five others the same as with it.
+
 ## 4. What changed from the original plan
 
 - **Kuru was redeployed around 15 October 2026.** `placeAndExecuteMarketBuy(..., isMargin, isFillOrKill)` from the build
@@ -202,7 +224,8 @@ Limits worth knowing:
 - The free nodes allow 20 requests a second each, but only 5 batches, and a list with one question counts as a batch. At 12 a second
   three of them refused 170 of 180 such lists, and none of 180 plain questions. The bot used to send lists.
 - We plan with about 12 calls a second each. The bot stays well under that and reads a block's changes in about
-  110 ms. A paid node would mostly buy reliability.
+  45 ms at the median from the host (110 ms before it moved there). A paid node would mostly buy reliability: free ones already
+  deliver transactions to the next block.
 - The block header flagged every price change in 700 blocks checked and every loan change in 400, so 60-75% of price
   reads could be skipped.
 - Hosting: about 130 GB a month when only watching, by Railway's own meter over 15 quiet minutes, with 80 MB of memory and 3% of a

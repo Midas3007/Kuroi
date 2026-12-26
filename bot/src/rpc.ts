@@ -115,6 +115,9 @@ export function host(url: string): string {
   }
 }
 
+/** What can be asked: a node over the web, or the open connection of a block feed. */
+export type Asked = Pick<Endpoint, "url" | "waitMs" | "resting" | "batch">;
+
 let turn = 0;
 
 export interface FastestOptions {
@@ -123,6 +126,8 @@ export interface FastestOptions {
   hedgeMs?: number;
   /** A node to include every time, unless it is resting. */
   always?: Endpoint | null;
+  /** Asked before the others. They only get their turn as the second one. */
+  first?: Asked | null;
 }
 
 /**
@@ -130,14 +135,15 @@ export interface FastestOptions {
  * as the first fails. Throws the first node's reason if neither has an answer.
  */
 export async function fastest(endpoints: Endpoint[], call: RpcCall, opts: FastestOptions = {}): Promise<unknown> {
-  const { timeoutMs = 2000, hedgeMs = 0, always } = opts;
+  const { timeoutMs = 2000, hedgeMs = 0, always, first: lead } = opts;
   const awake = endpoints.filter((e) => !e.resting);
   const pool = awake.length > 0 ? awake : endpoints;
   const start = turn++;
-  const picks = [0, 1].slice(0, pool.length).map((i) => pool[(start + i) % pool.length]!);
+  const picks: Asked[] = [0, 1].slice(0, pool.length).map((i) => pool[(start + i) % pool.length]!);
+  if (lead && !lead.resting) picks.splice(0, picks.length, lead, picks[0]!);
   if (always && !always.resting) picks.splice(1, 1, always);
 
-  const ask = async (ep: Endpoint) => {
+  const ask = async (ep: Asked) => {
     // An answer that starts this late is about a block that is long gone.
     if (ep.waitMs > 600) throw new Error(`${host(ep.url)}: too many requests waiting`);
     const [r] = await ep.batch([call], timeoutMs);

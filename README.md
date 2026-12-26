@@ -77,6 +77,8 @@ The bot runs on Monad's free public nodes.
   wait for each other.
 - **A gap is checked in one step.** Profit, gas and access list are asked for at the same time, because most gaps last one block. The
   log says why when a gap was not traded.
+- **`KUROI_PROBE`** set to any new value measures once, at the next start, how many blocks later a transaction lands. It takes about
+  two minutes, during which the bot does not trade, and a tenth of a cent.
 - **`MONAD_PRIVATE_URL`** is an optional node with your own key, used only for the last check before a trade and for sending
   it. A free plan is enough. If its plan runs out, the public nodes carry on.
 
